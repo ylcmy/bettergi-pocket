@@ -8,6 +8,7 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -767,5 +768,63 @@ class GestureReleaseInstrumentedTest {
             assertFalse(h.composer.hasHold())
             assertFalse(h.composer.manualRecoveryRequired())
         }
+    }
+
+    @Test
+    fun composerGettersFromProviderThreadWaitForHandlerState() {
+        val h = Harness()
+        val mainEntered = CountDownLatch(1)
+        val releaseMain = CountDownLatch(1)
+        val blocker = Thread({
+            instrumentation.runOnMainSync {
+                mainEntered.countDown()
+                releaseMain.await(3, TimeUnit.SECONDS)
+            }
+        }, "MainHandlerBlocker").apply { start() }
+        assertTrue(mainEntered.await(1, TimeUnit.SECONDS))
+        val canStart = FutureTask { h.composer.canStartNewBatch() }
+        val hasHold = FutureTask { h.composer.hasHold() }
+        Thread(canStart, "CanStartReader").start()
+        Thread(hasHold, "HasHoldReader").start()
+        SystemClock.sleep(150)
+        assertFalse("provider getter must block on handler state", canStart.isDone)
+        assertFalse("hold query must block on handler state", hasHold.isDone)
+        releaseMain.countDown()
+        blocker.join(1000)
+        assertTrue(canStart.get(1, TimeUnit.SECONDS))
+        assertFalse(hasHold.get(1, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun concurrentComposerReadsDoNotRaceHandlerMutations() {
+        val h = Harness()
+        val permit = h.authority.open(InputTask.PATHING, 6L).permit!!
+        val failures = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val readers = List(2) { index ->
+            Thread({
+                repeat(40) {
+                    try {
+                        h.composer.canStartNewBatch()
+                        h.composer.hasHold()
+                    } catch (error: Throwable) {
+                        failures += error
+                    }
+                }
+            }, "ComposerReader-$index").apply { start() }
+        }
+        repeat(40) { index ->
+            onMain {
+                assertEquals(
+                    DispatchReceipt.ACCEPTED,
+                    h.composer.tap(permit, 100 + index, 100, 25),
+                )
+            }
+            h.finish()
+        }
+        readers.forEach { it.join(2000) }
+        assertTrue(failures.joinToString(), failures.isEmpty())
+        val cleanup = h.release()
+        assertTrue(cleanup.get(1, TimeUnit.SECONDS))
+        onMain { assertFalse(h.composer.hasHold()) }
     }
 }

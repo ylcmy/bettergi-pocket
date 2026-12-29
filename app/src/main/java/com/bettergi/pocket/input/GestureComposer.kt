@@ -446,11 +446,11 @@ class GestureComposer internal constructor(
         waiters.forEach { it.complete(success) }
     }
 
-    fun hasHold(): Boolean = fingers.isNotEmpty()
+    fun hasHold(): Boolean = runSync { fingers.isNotEmpty() }
 
-    fun canStartNewBatch(): Boolean {
+    fun canStartNewBatch(): Boolean = runSync {
         val snapshot = safety.snapshot()
-        return !closed && !dispatching && !releasing && !releaseFailed && !releaseUncertain &&
+        !closed && !dispatching && !releasing && !releaseFailed && !releaseUncertain &&
             fingers.isEmpty() && pendingInstants.isEmpty() && !pendingHoldChange && pendingDowns.isEmpty() &&
             authorizedQueue.isEmpty() && deferredAuthorized.isEmpty() &&
             !snapshot.manualRecoveryRequired && snapshot.releaseConfirmed

@@ -21,27 +21,39 @@ class MainInputChannelTest {
         var openGate: CountDownLatch? = null
         var openEntered = CountDownLatch(0)
         var locked = false
+        var serviceConnection = "conn-1"
+        var activePermit: InputPermit? = null
+        var enforceActivePermit = false
+        private var connectionGeneration = 1
+
+        fun reconnectService() {
+            connectionGeneration += 1
+            serviceConnection = "conn-$connectionGeneration"
+            activePermit = null
+        }
 
         override fun openPermit(task: InputTask, batchId: Long): PermitGrant {
             events += "open:$task:$batchId"
             openEntered.countDown()
             openGate?.await(5, TimeUnit.SECONDS)
             if (locked) return PermitGrant(reason = "输入尚未恢复")
-            return PermitGrant(InputPermit("conn-1", batchId, task))
+            return PermitGrant(InputPermit(serviceConnection, batchId, task).also { activePermit = it })
         }
 
         override fun revokePermit(permit: InputPermit): Boolean {
             events += "revoke:${permit.task}:${permit.batchId}"
+            if (activePermit == permit) activePermit = null
             return true
         }
 
         override fun releaseBatch(scope: InputBatch, timeoutMs: Long): Boolean {
             events += "cleanup:${scope.batchId}"
-            return true
+            return scope.connectionId == serviceConnection
         }
 
         override fun reportUnknown(permit: InputPermit, reason: String): Boolean {
             events += "unknown:${permit.batchId}"
+            if (activePermit == permit) activePermit = null
             locked = true
             return true
         }
@@ -51,6 +63,7 @@ class MainInputChannelTest {
             dispatchEntered.countDown()
             dispatchGate?.await(5, TimeUnit.SECONDS)
             if (throwOnDispatch) error("bridge timeout")
+            if (enforceActivePermit && activePermit != permit) return DispatchReceipt.NOT_ACCEPTED
             return nextDispatchReceipt
         }
     }
@@ -216,6 +229,62 @@ class MainInputChannelTest {
             assertEquals("replacement never receives a dispatch", 1, bridge.events.count { it.startsWith("dispatch:") })
         } finally {
             gate.countDown()
+            channel.close()
+        }
+    }
+
+    @Test
+    fun `service reconnect invalidates stale session and fresh permit recovers`() {
+        val bridge = RecordingBridge().apply { enforceActivePermit = true }
+        var nextBatch = 80L
+        val channel = MainInputChannel(bridge = bridge, batchIds = { nextBatch++ })
+        try {
+            val stale = channel.open(InputTask.REALTIME)!!
+            assertEquals(
+                DispatchReceipt.ACCEPTED,
+                stale.dispatch(InputGesture.Tap(1, 1)).get(2, TimeUnit.SECONDS),
+            )
+            bridge.reconnectService()
+
+            assertEquals(
+                DispatchReceipt.NOT_ACCEPTED,
+                stale.dispatch(InputGesture.Tap(2, 2)).get(2, TimeUnit.SECONDS),
+            )
+            assertFalse("rejection must deactivate the stale session before completion", stale.isActive())
+
+            val fresh = channel.open(InputTask.REALTIME)
+            assertNotNull("realtime must recover after the accessibility service restarts", fresh)
+            assertEquals("conn-2", fresh!!.permit.connectionId)
+            assertEquals(81L, fresh.permit.batchId)
+            assertEquals(
+                DispatchReceipt.ACCEPTED,
+                fresh.dispatch(InputGesture.Tap(3, 3)).get(2, TimeUnit.SECONDS),
+            )
+        } finally {
+            channel.close()
+        }
+    }
+
+    @Test
+    fun `reconnect rejection discards queued actions from stale batch`() {
+        val bridge = RecordingBridge().apply { enforceActivePermit = true }
+        val channel = MainInputChannel(bridge = bridge, batchIds = { 90L })
+        try {
+            val stale = channel.open(InputTask.REALTIME)!!
+            val gate = CountDownLatch(1)
+            bridge.dispatchGate = gate
+            bridge.dispatchEntered = CountDownLatch(1)
+            val first = stale.dispatch(InputGesture.Tap(1, 1))
+            assertTrue(bridge.dispatchEntered.await(1, TimeUnit.SECONDS))
+            val queued = stale.dispatch(InputGesture.Tap(2, 2))
+            bridge.reconnectService()
+            gate.countDown()
+
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, first.get(2, TimeUnit.SECONDS))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, queued.get(2, TimeUnit.SECONDS))
+            assertFalse(stale.isActive())
+            assertEquals("queued action must not be sent after rejection", 1, bridge.events.count { it.startsWith("dispatch:") })
+        } finally {
             channel.close()
         }
     }

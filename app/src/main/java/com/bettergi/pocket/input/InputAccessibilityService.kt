@@ -15,6 +15,7 @@ import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
 import com.bettergi.pocket.genshin.GenshinPackages
+import java.io.File
 
 data class InputRecoveryState(val required: Boolean, val reason: String?)
 
@@ -127,7 +128,7 @@ class InputAccessibilityService : AccessibilityService() {
                 !snapshot.manualRecoveryRequired && snapshot.releaseConfirmed
             },
             onUnknown = { reason ->
-                touchSafety.requireRecovery(touchSafety.currentEpoch(), reason)
+                touchSafety.forceRecovery(reason)
             },
         )
 
@@ -142,7 +143,7 @@ class InputAccessibilityService : AccessibilityService() {
 
         private const val USAGE_CACHE_MS = 1000L
         private const val USAGE_LOOKBACK_MS = 6 * 60 * 60 * 1000L
-        private const val SAFETY_PREFS = "input_touch_safety"
+        private const val SAFETY_STATE_FILE = "input_touch_safety.state"
 
         @Volatile
         private var appContext: Context? = null
@@ -161,9 +162,7 @@ class InputAccessibilityService : AccessibilityService() {
         fun attach(context: Context) {
             val app = context.applicationContext
             appContext = app
-            touchSafety.attachStorage(
-                app.getSharedPreferences(SAFETY_PREFS, Context.MODE_PRIVATE),
-            )
+            touchSafety.attachFile(File(app.filesDir, SAFETY_STATE_FILE))
         }
 
         fun inputRecoveryState(): InputRecoveryState {
@@ -348,7 +347,7 @@ class InputAccessibilityService : AccessibilityService() {
             if (bundle?.getBoolean(KEY_OK, false) == true) return true
             // The service may be alive but unable to answer; persist a local
             // lock so a later connection cannot treat this outcome as success.
-            touchSafety.requireRecovery(touchSafety.currentEpoch(), reason)
+            forceLocalRecovery(reason)
             return false
         }
 
@@ -680,7 +679,7 @@ class InputAccessibilityService : AccessibilityService() {
             val connection = extras?.getString(KEY_CONNECTION_ID) ?: return false
             if (!permitAuthority.allowsCleanup(connection)) return false
             permitAuthority.revokeActive()
-            touchSafety.requireRecovery(touchSafety.currentEpoch(), reason)
+            touchSafety.forceRecovery(reason)
             return true
         }
 
@@ -688,8 +687,14 @@ class InputAccessibilityService : AccessibilityService() {
             val extras = scopeBundle(scope).apply { putString(KEY_REASON, reason) }
             val bundle = remoteCall(METHOD_RELEASE_UNCERTAIN, extras)
             if (bundle != null) return bundle.getBoolean(KEY_OK, false)
-            touchSafety.requireRecovery(touchSafety.currentEpoch(), reason)
+            forceLocalRecovery(reason)
             return false
+        }
+
+        private fun forceLocalRecovery(reason: String) {
+            touchSafety.forceRecovery(reason)
+            val context = appContext ?: return
+            context.sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(context.packageName))
         }
 
         private fun receiptBundle(receipt: DispatchReceipt): Bundle = Bundle().apply {

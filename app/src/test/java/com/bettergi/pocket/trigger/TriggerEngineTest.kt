@@ -22,6 +22,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -92,21 +94,39 @@ class TriggerEngineTest {
 
     private class RecordingBridge : InputBridge {
         val events = CopyOnWriteArrayList<String>()
+        var enforceActivePermit = false
+        var activePermit: InputPermit? = null
+        var serviceConnection = "conn-1"
+        private var connectionGeneration = 1
+
+        fun reconnectService() {
+            connectionGeneration += 1
+            serviceConnection = "conn-$connectionGeneration"
+            activePermit = null
+        }
+
         override fun openPermit(task: InputTask, batchId: Long): PermitGrant {
             events += "open:$task:$batchId"
-            return PermitGrant(InputPermit("conn-1", batchId, task))
+            return PermitGrant(InputPermit(serviceConnection, batchId, task).also { activePermit = it })
         }
         override fun revokePermit(permit: InputPermit): Boolean {
             events += "revoke:${permit.task}:${permit.batchId}"
+            if (activePermit == permit) activePermit = null
             return true
         }
         override fun releaseBatch(scope: InputBatch, timeoutMs: Long): Boolean {
             events += "cleanup:${scope.batchId}"
             return true
         }
-        override fun reportUnknown(permit: InputPermit, reason: String): Boolean = true
-        override fun dispatch(permit: InputPermit, gesture: InputGesture): DispatchReceipt =
-            DispatchReceipt.ACCEPTED
+        override fun reportUnknown(permit: InputPermit, reason: String): Boolean {
+            if (activePermit == permit) activePermit = null
+            return true
+        }
+        override fun dispatch(permit: InputPermit, gesture: InputGesture): DispatchReceipt {
+            events += "dispatch:${permit.batchId}:${gesture.kind}"
+            if (enforceActivePermit && activePermit != permit) return DispatchReceipt.NOT_ACCEPTED
+            return DispatchReceipt.ACCEPTED
+        }
     }
 
     private class RecordingActions : AutomationController {
@@ -121,6 +141,24 @@ class TriggerEngineTest {
                 actions += action
             }
             return CompletableFuture.completedFuture(DispatchReceipt.ACCEPTED)
+        }
+    }
+
+    private class DispatchingActions : AutomationController {
+        val receipts = CopyOnWriteArrayList<DispatchReceipt>()
+        val sessions = CopyOnWriteArrayList<InputSession>()
+
+        override fun execute(
+            session: InputSession?,
+            action: AutomationAction,
+        ): CompletableFuture<DispatchReceipt> {
+            if (session == null) return CompletableFuture.completedFuture(DispatchReceipt.NOT_ACCEPTED)
+            sessions += session
+            val result = session.dispatch(InputGesture.Tap(10, 20))
+            result.whenComplete { receipt, _ ->
+                receipts += if (receipt == null) DispatchReceipt.UNKNOWN else receipt
+            }
+            return result
         }
     }
 
@@ -260,6 +298,48 @@ class TriggerEngineTest {
         } finally {
             TaskGate.exclusiveRunning = false
             gate.countDown()
+            engine.release()
+            channel.close()
+        }
+    }
+
+    @Test
+    fun `service restart invalidates stale realtime session and next tick reacquires`() {
+        val bridge = RecordingBridge().apply { enforceActivePermit = true }
+        var nextBatch = 30L
+        val channel = MainInputChannel(bridge = bridge, batchIds = { nextBatch++ })
+        val settings = FakeSettings(enabledSettings())
+        val actions = DispatchingActions()
+        val scheduler = FakeScheduler()
+        val engine = TriggerEngine(
+            settingsSource = settings,
+            captureSource = FakeCapture(),
+            features = listOf(DemoFeature()),
+            actionController = actions,
+            inputChannel = channel,
+            scheduler = scheduler,
+        )
+        try {
+            engine.start()
+            scheduler.runNext()
+            waitUntil { actions.receipts.size == 1 }
+            assertEquals(DispatchReceipt.ACCEPTED, actions.receipts[0])
+
+            bridge.reconnectService()
+            scheduler.runNext()
+            waitUntil { actions.receipts.size == 2 }
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, actions.receipts[1])
+            assertFalse("stale session must be inactive before rejection returns", actions.sessions[0].isActive())
+
+            scheduler.runNext()
+            waitUntil { actions.receipts.size == 3 }
+            assertEquals(DispatchReceipt.ACCEPTED, actions.receipts[2])
+            assertNotEquals(
+                actions.sessions[0].permit.connectionId,
+                actions.sessions[2].permit.connectionId,
+            )
+            assertEquals(2, bridge.events.count { it.startsWith("open:") })
+        } finally {
             engine.release()
             channel.close()
         }

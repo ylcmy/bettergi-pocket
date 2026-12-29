@@ -465,8 +465,8 @@ class MainInputChannel(
                 onFailure = { DispatchReceipt.UNKNOWN },
             ) { receipt ->
                 inFlight = null
-                request.result.complete(receipt)
                 handleDispatchFinished(request, receipt)
+                request.result.complete(receipt)
             }
             return
         }
@@ -502,9 +502,20 @@ class MainInputChannel(
         }
         if (state?.session === request.session) {
             finishClosingIfReady(state)
-        } else {
-            pumpDispatches()
+            return
         }
+        if (receipt == DispatchReceipt.NOT_ACCEPTED) {
+            request.session.deactivate()
+            if (active === request.session && closing == null) {
+                startClosing(
+                    request.session,
+                    cleanup = true,
+                    result = CompletableFuture(),
+                )
+            }
+            return
+        }
+        pumpDispatches()
     }
 
     private fun <T> submitRpc(
