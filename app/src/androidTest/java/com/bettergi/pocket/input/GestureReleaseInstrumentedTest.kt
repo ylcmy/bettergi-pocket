@@ -36,7 +36,14 @@ class GestureReleaseInstrumentedTest {
         val callback: AccessibilityService.GestureResultCallback,
     )
 
-    private inner class Harness(val safety: TouchSafetyState = TouchSafetyState()) {
+    private inner class Harness(
+        val safety: TouchSafetyState = TouchSafetyState(),
+        val authority: InputPermitAuthority = InputPermitAuthority(
+            newConnectionId = { "test-connection" },
+            inputAllowed = { !safety.snapshot().manualRecoveryRequired && safety.snapshot().releaseConfirmed },
+            onUnknown = { safety.requireRecovery(safety.currentEpoch(), it) },
+        ),
+    ) {
         val pending = ArrayDeque<Dispatch>()
         var accept = true
         var failure: RuntimeException? = null
@@ -45,7 +52,11 @@ class GestureReleaseInstrumentedTest {
                 failure?.let { throw it }
                 if (accept) pending.addLast(Dispatch(gesture, callback!!))
                 accept
-            }, safety)
+            }, safety, authority)
+        }
+
+        init {
+            authority.connect()
         }
 
         fun finish(cancel: Boolean = false) {
@@ -657,6 +668,104 @@ class GestureReleaseInstrumentedTest {
             assertTrue(h.composer.manualRecoveryRequired())
             assertEquals("抬手被取消", h.composer.manualRecoveryReason())
             assertFalse(h.composer.releaseConfirmed())
+        }
+    }
+
+    @Test
+    fun authorizedDispatchReturnsAcceptedOnlyAfterGestureSubmission() {
+        val h = Harness()
+        val permit = h.authority.open(InputTask.REALTIME, 1L).permit!!
+        onMain {
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(permit, 100, 200, 30))
+        }
+        assertEquals(1, h.pending.size)
+        h.finish()
+
+        onMain { h.accept = false }
+        onMain {
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(permit, 120, 220, 30))
+            assertTrue(h.authority.validate(permit))
+            assertFalse(h.composer.manualRecoveryRequired())
+        }
+    }
+
+    @Test
+    fun revokeBeforeQueuedAuthorizedDispatchCompletesProducesNoGesture() {
+        val h = Harness()
+        val permit = h.authority.open(InputTask.PATHING, 2L).permit!!
+        onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(permit, 100, 100)) }
+        val queued = FutureTask { h.composer.tap(permit, 200, 200, 30) }
+        val queuedThread = Thread(queued, "AuthorizedTapTest").apply { start() }
+        val deadline = SystemClock.uptimeMillis() + 1000L
+        while (queuedThread.state != Thread.State.WAITING &&
+            queuedThread.state != Thread.State.TIMED_WAITING &&
+            SystemClock.uptimeMillis() < deadline
+        ) {
+            SystemClock.sleep(5)
+        }
+        assertTrue("tap should be waiting behind the active stroke", queuedThread.state in setOf(
+            Thread.State.WAITING,
+            Thread.State.TIMED_WAITING,
+        ))
+        assertTrue(h.authority.revoke(permit))
+        h.finish()
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, queued.get(1, TimeUnit.SECONDS))
+        onMain {
+            assertTrue("revoked queued tap must not reach dispatchGesture", h.pending.isEmpty())
+            assertFalse(h.composer.manualRecoveryRequired())
+        }
+        val cleanup = h.release()
+        h.finish()
+        assertTrue(cleanup.get(1, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun unknownAuthorizedDispatchLocksAndRevokesWithoutRetry() {
+        val h = Harness()
+        val permit = h.authority.open(InputTask.REALTIME, 3L).permit!!
+        onMain { h.failure = IllegalStateException("binder dropped") }
+        onMain {
+            assertEquals(DispatchReceipt.UNKNOWN, h.composer.tap(permit, 300, 300, 30))
+            assertTrue(h.composer.manualRecoveryRequired())
+            assertFalse(h.authority.validate(permit))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(permit, 310, 310, 30))
+            assertTrue("unknown outcome must not be replayed", h.pending.isEmpty())
+        }
+    }
+
+    @Test
+    fun scopedCleanupWorksAfterRevokeAndOldBatchCannotLiftReplacement() {
+        val h = Harness()
+        val first = h.authority.open(InputTask.PATHING, 4L).permit!!
+        onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(first, 100, 100)) }
+        h.finish()
+        assertTrue(h.authority.revoke(first))
+        onMain {
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.padHold(first, 150, 150))
+            assertTrue(h.composer.releaseBatch(first.connectionId, first.batchId))
+        }
+        assertTrue(h.pending.single().gesture.let { !it.getStroke(0).willContinue() })
+        h.finish()
+        onMain {
+            assertFalse(h.composer.hasHold())
+            assertFalse(h.composer.manualRecoveryRequired())
+        }
+
+        val second = h.authority.open(InputTask.REALTIME, 5L).permit!!
+        onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(second, 200, 200)) }
+        h.finish()
+        onMain {
+            assertTrue("old batch cleanup stays idempotent", h.composer.releaseBatch(first.connectionId, first.batchId))
+            assertTrue("replacement batch remains pressed", h.composer.hasHold())
+            assertTrue("no extra gesture may be emitted for the old batch", h.pending.isEmpty())
+            assertTrue(h.composer.releaseBatch(second.connectionId, second.batchId))
+        }
+        val lift = h.pending.single().gesture
+        assertFalse(lift.getStroke(0).willContinue())
+        h.finish()
+        onMain {
+            assertFalse(h.composer.hasHold())
+            assertFalse(h.composer.manualRecoveryRequired())
         }
     }
 }

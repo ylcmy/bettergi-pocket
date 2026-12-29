@@ -4,37 +4,77 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.bettergi.pocket.overlay.OverlayWindowController
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicBoolean
 
-class AccessibilityAutomationController(
-    private val overlayController: OverlayWindowController,
+class AccessibilityAutomationController internal constructor(
+    private val schedule: (delayMs: Long, task: () -> Unit) -> Unit,
+    private val preparePassthrough: (Int, Int) -> Boolean,
+    private val restorePassthrough: () -> Unit,
 ) : AutomationController {
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val restorePassthrough = Runnable { overlayController.restoreClickPassthrough() }
+    constructor(overlayController: OverlayWindowController) : this(
+        schedule = mainScheduler(),
+        preparePassthrough = overlayController::prepareClickPassthrough,
+        restorePassthrough = { overlayController.restoreClickPassthrough() },
+    )
 
-    override fun execute(action: AutomationAction) {
+    override fun execute(
+        session: InputSession?,
+        action: AutomationAction,
+    ): CompletableFuture<DispatchReceipt> {
+        val result = CompletableFuture<DispatchReceipt>()
         when (action) {
-            is ClickAction -> executeClick(action)
+            is ClickAction -> executeClick(session, action, result)
         }
+        return result
     }
 
-    private fun executeClick(action: ClickAction) {
-        if (!InputAccessibilityService.isConnected()) {
-            Log.w(TAG, "skip click, accessibility service is not connected")
+    private fun executeClick(
+        session: InputSession?,
+        action: ClickAction,
+        result: CompletableFuture<DispatchReceipt>,
+    ) {
+        if (session == null || !session.isActive()) {
+            result.complete(DispatchReceipt.NOT_ACCEPTED)
             return
         }
-        mainHandler.post {
-            val needPassthrough = overlayController.prepareClickPassthrough(action.x, action.y)
-            val dispatched = InputAccessibilityService.click(action.x, action.y, action.durationMs)
-            if (!dispatched) {
-                if (needPassthrough) {
-                    overlayController.restoreClickPassthrough()
-                }
-                Log.w(TAG, "dispatchGesture failed at ${action.x},${action.y}")
-                return@post
+        schedule(0L) {
+            if (!session.isActive()) {
+                result.complete(DispatchReceipt.NOT_ACCEPTED)
+                return@schedule
             }
-            if (needPassthrough) {
-                mainHandler.removeCallbacks(restorePassthrough)
-                mainHandler.postDelayed(restorePassthrough, action.durationMs + RESTORE_TOUCH_DELAY_MS)
+            val armed = try {
+                preparePassthrough(action.x, action.y)
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "prepare click passthrough failed", error)
+                false
+            }
+            val restored = AtomicBoolean(false)
+            fun restore() {
+                if (armed && restored.compareAndSet(false, true)) {
+                    restorePassthrough()
+                }
+            }
+            if (!session.isActive()) {
+                restore()
+                result.complete(DispatchReceipt.NOT_ACCEPTED)
+                return@schedule
+            }
+            val dispatched = session.dispatch(InputGesture.Tap(action.x, action.y, action.durationMs))
+            dispatched.whenComplete { receipt, error ->
+                val finalReceipt = if (error != null || receipt == null) {
+                    DispatchReceipt.UNKNOWN
+                } else {
+                    receipt
+                }
+                if (finalReceipt == DispatchReceipt.ACCEPTED) {
+                    if (armed) {
+                        schedule(action.durationMs + RESTORE_TOUCH_DELAY_MS) { restore() }
+                    }
+                } else if (armed) {
+                    schedule(0L) { restore() }
+                }
+                result.complete(finalReceipt)
             }
         }
     }
@@ -42,5 +82,16 @@ class AccessibilityAutomationController(
     private companion object {
         const val TAG = "BetterGI.Input"
         const val RESTORE_TOUCH_DELAY_MS = 40L
+
+        fun mainScheduler(): (Long, () -> Unit) -> Unit {
+            val handler = Handler(Looper.getMainLooper())
+            return { delayMs, task ->
+                if (delayMs <= 0L) {
+                    handler.post(Runnable(task))
+                } else {
+                    handler.postDelayed(Runnable(task), delayMs)
+                }
+            }
+        }
     }
 }

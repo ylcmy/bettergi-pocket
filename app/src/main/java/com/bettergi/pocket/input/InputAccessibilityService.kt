@@ -20,9 +20,11 @@ data class InputRecoveryState(val required: Boolean, val reason: String?)
 
 class InputAccessibilityService : AccessibilityService() {
     private var composer: GestureComposer? = null
+    private var connectionId: String? = null
 
     override fun onServiceConnected() {
-        composer = GestureComposer(this, Handler(Looper.getMainLooper()), touchSafety)
+        connectionId = permitAuthority.connect()
+        composer = GestureComposer(this, Handler(Looper.getMainLooper()), touchSafety, permitAuthority)
         touchSafety.onChange = { notifyStateChanged() }
         instance = this
         Log.i(TAG, "accessibility service connected")
@@ -47,15 +49,18 @@ class InputAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        permitAuthority.revokeActive()
         composer?.releaseAll()
     }
 
     private fun clearInstance() {
         if (instance === this) {
+            connectionId?.let(permitAuthority::disconnect)
             composer?.onConnectionLost()
             touchSafety.onChange = null
             composer = null
             instance = null
+            connectionId = null
             lastAppPackage = null
             notifyStateChanged()
         }
@@ -88,7 +93,16 @@ class InputAccessibilityService : AccessibilityService() {
         private const val METHOD_RELEASE_ALL = "releaseAll"
         private const val METHOD_RELEASE_ALL_AND_WAIT = "releaseAllAndWait"
         private const val METHOD_RECOVER_INPUT = "recoverInput"
+        private const val METHOD_PERMIT_OPEN = "permit.open"
+        private const val METHOD_PERMIT_REVOKE = "permit.revoke"
+        private const val METHOD_PERMIT_UNKNOWN = "permit.unknown"
+        private const val METHOD_RELEASE_UNCERTAIN = "release.uncertain"
         private const val KEY_CONNECTED = "connected"
+        private const val KEY_CONNECTION_ID = "connection_id"
+        private const val KEY_BATCH_ID = "batch_id"
+        private const val KEY_TASK = "task"
+        private const val KEY_RECEIPT = "receipt"
+        private const val KEY_REASON = "reason"
         private const val KEY_LAST_PACKAGE = "last_package"
         private const val KEY_RECOVERY_REQUIRED = "recovery_required"
         private const val KEY_RECOVERY_REASON = "recovery_reason"
@@ -106,6 +120,16 @@ class InputAccessibilityService : AccessibilityService() {
         private var instance: InputAccessibilityService? = null
 
         internal val touchSafety = TouchSafetyState()
+
+        internal val permitAuthority = InputPermitAuthority(
+            inputAllowed = {
+                val snapshot = touchSafety.snapshot()
+                !snapshot.manualRecoveryRequired && snapshot.releaseConfirmed
+            },
+            onUnknown = { reason ->
+                touchSafety.requireRecovery(touchSafety.currentEpoch(), reason)
+            },
+        )
 
         @Volatile
         private var lastAppPackage: String? = null
@@ -289,14 +313,50 @@ class InputAccessibilityService : AccessibilityService() {
             recoverCheck = null
         }
 
-        fun click(x: Int, y: Int, durationMs: Long = 50L): Boolean {
-            if (instance != null) return clickLocal(x, y, durationMs)
+        fun openPermit(task: InputTask, batchId: Long): PermitGrant {
+            if (composer() != null) return openPermitLocal(task, batchId)
             val extras = Bundle().apply {
-                putInt(KEY_X, x)
-                putInt(KEY_Y, y)
-                putLong(KEY_DURATION, durationMs)
+                putString(KEY_TASK, task.name)
+                putLong(KEY_BATCH_ID, batchId)
             }
-            return remoteCall(METHOD_CLICK, extras)?.getBoolean(KEY_OK, false) == true
+            val bundle = remoteCall(METHOD_PERMIT_OPEN, extras)
+                ?: return PermitGrant(reason = "无障碍桥接不可用")
+            if (!bundle.getBoolean(KEY_OK, false)) {
+                return PermitGrant(reason = bundle.getString(KEY_REASON))
+            }
+            val connection = bundle.getString(KEY_CONNECTION_ID)
+                ?: return PermitGrant(reason = "无障碍连接标识缺失")
+            val returnedTask = parseTask(bundle.getString(KEY_TASK)) ?: task
+            return PermitGrant(InputPermit(connection, batchId, returnedTask))
+        }
+
+        fun revokePermit(permit: InputPermit): Boolean {
+            if (composer() != null) return permitAuthority.revoke(permit)
+            return remoteCall(METHOD_PERMIT_REVOKE, permitBundle(permit))
+                ?.getBoolean(KEY_OK, false) == true
+        }
+
+        fun reportUnknown(permit: InputPermit, reason: String): Boolean {
+            if (composer() != null) {
+                permitAuthority.reportUnknown(permit, reason)
+                return true
+            }
+            val bundle = remoteCall(
+                METHOD_PERMIT_UNKNOWN,
+                permitBundle(permit).apply { putString(KEY_REASON, reason) },
+            )
+            if (bundle?.getBoolean(KEY_OK, false) == true) return true
+            // The service may be alive but unable to answer; persist a local
+            // lock so a later connection cannot treat this outcome as success.
+            touchSafety.requireRecovery(touchSafety.currentEpoch(), reason)
+            return false
+        }
+
+        fun click(permit: InputPermit, x: Int, y: Int, durationMs: Long = 50L): DispatchReceipt {
+            val extras = pointBundle(x, y).apply { putLong(KEY_DURATION, durationMs) }
+            return dispatchCall(permit, METHOD_CLICK, extras) { composer, granted ->
+                composer.tap(granted, x, y, durationMs)
+            }
         }
 
         fun handleBridgeCall(method: String, extras: Bundle?): Bundle {
@@ -304,49 +364,93 @@ class InputAccessibilityService : AccessibilityService() {
                 METHOD_STATUS -> Bundle().apply {
                     val safety = touchSafety.snapshot()
                     putBoolean(KEY_CONNECTED, instance != null)
+                    putString(KEY_CONNECTION_ID, permitAuthority.currentConnectionId())
                     putString(KEY_LAST_PACKAGE, lastAppPackage)
                     putBoolean(KEY_RECOVERY_REQUIRED, safety.manualRecoveryRequired)
                     putString(KEY_RECOVERY_REASON, safety.reason)
                 }
-                METHOD_CLICK -> okBundle(
-                    clickLocal(
+                METHOD_CLICK -> handleDispatch(extras) { composer, permit ->
+                    composer.tap(
+                        permit,
                         extras.int(KEY_X),
                         extras.int(KEY_Y),
                         extras.long(KEY_DURATION, 50L),
-                    ),
-                )
-                METHOD_PAD_HOLD -> okBundle(composer()?.padHold(extras.int(KEY_X), extras.int(KEY_Y)) == true)
-                METHOD_PAD_RELEASE -> okBundle(composer()?.padRelease() == true)
-                METHOD_BUTTON_DOWN -> okBundle(
-                    composer()?.buttonDown(extras.string(KEY_ID), extras.int(KEY_X), extras.int(KEY_Y)) == true,
-                )
-                METHOD_BUTTON_UP -> okBundle(composer()?.buttonUp(extras.string(KEY_ID)) == true)
-                METHOD_TAP -> okBundle(
-                    composer()?.tap(extras.int(KEY_X), extras.int(KEY_Y), extras.long(KEY_DURATION, 50L)) == true,
-                )
-                METHOD_SWIPE -> okBundle(
-                    composer()?.swipe(
+                    )
+                }
+                METHOD_PAD_HOLD -> handleDispatch(extras) { composer, permit ->
+                    composer.padHold(permit, extras.int(KEY_X), extras.int(KEY_Y))
+                }
+                METHOD_PAD_RELEASE -> handleDispatch(extras) { composer, permit ->
+                    composer.padRelease(permit)
+                }
+                METHOD_BUTTON_DOWN -> handleDispatch(extras) { composer, permit ->
+                    composer.buttonDown(
+                        permit,
+                        extras.string(KEY_ID),
+                        extras.int(KEY_X),
+                        extras.int(KEY_Y),
+                    )
+                }
+                METHOD_BUTTON_UP -> handleDispatch(extras) { composer, permit ->
+                    composer.buttonUp(permit, extras.string(KEY_ID))
+                }
+                METHOD_TAP -> handleDispatch(extras) { composer, permit ->
+                    composer.tap(
+                        permit,
+                        extras.int(KEY_X),
+                        extras.int(KEY_Y),
+                        extras.long(KEY_DURATION, 50L),
+                    )
+                }
+                METHOD_SWIPE -> handleDispatch(extras) { composer, permit ->
+                    composer.swipe(
+                        permit,
                         extras.int(KEY_X),
                         extras.int(KEY_Y),
                         extras.int(KEY_X2),
                         extras.int(KEY_Y2),
                         extras.long(KEY_DURATION, 80L),
-                    ) == true,
-                )
-                METHOD_PINCH -> okBundle(
-                    composer()?.pinch(
-                        extras.int(KEY_X), extras.int(KEY_Y),
-                        extras.int(KEY_START_SPAN), extras.int(KEY_END_SPAN), extras.long(KEY_DURATION, 400L),
-                    ) == true,
-                )
-                METHOD_DRAG_BEGIN -> okBundle(composer()?.dragBegin(extras.int(KEY_X), extras.int(KEY_Y)) == true)
-                METHOD_DRAG_STEP -> okBundle(
-                    composer()?.dragStep(extras.int(KEY_X), extras.int(KEY_Y), extras.long(KEY_DURATION, 20L)) == true,
-                )
-                METHOD_DRAG_END -> okBundle(composer()?.dragEnd() == true)
-                METHOD_RELEASE_ALL -> okBundle(composer()?.releaseAll() == true)
+                    )
+                }
+                METHOD_PINCH -> handleDispatch(extras) { composer, permit ->
+                    composer.pinch(
+                        permit,
+                        extras.int(KEY_X),
+                        extras.int(KEY_Y),
+                        extras.int(KEY_START_SPAN),
+                        extras.int(KEY_END_SPAN),
+                        extras.long(KEY_DURATION, 400L),
+                    )
+                }
+                METHOD_DRAG_BEGIN -> handleDispatch(extras) { composer, permit ->
+                    composer.dragBegin(permit, extras.int(KEY_X), extras.int(KEY_Y))
+                }
+                METHOD_DRAG_STEP -> handleDispatch(extras) { composer, permit ->
+                    composer.dragStep(
+                        permit,
+                        extras.int(KEY_X),
+                        extras.int(KEY_Y),
+                        extras.long(KEY_DURATION, 20L),
+                    )
+                }
+                METHOD_DRAG_END -> handleDispatch(extras) { composer, permit ->
+                    composer.dragEnd(permit)
+                }
+                METHOD_RELEASE_ALL -> okBundle(handleRelease(extras, wait = false))
                 METHOD_RELEASE_ALL_AND_WAIT -> okBundle(
-                    composer()?.releaseAllAndWait(extras.long(KEY_DURATION, 3000L)) == true,
+                    handleRelease(extras, wait = true, timeoutMs = extras.long(KEY_DURATION, 3000L)),
+                )
+                METHOD_PERMIT_OPEN -> handleOpenPermit(extras)
+                METHOD_PERMIT_REVOKE -> okBundle(
+                    extras.permitOrNull()?.let(permitAuthority::revoke) == true,
+                )
+                METHOD_PERMIT_UNKNOWN -> {
+                    val reason = extras.string(KEY_REASON).ifBlank { "手势派发结果未知" }
+                    permitAuthority.reportUnknown(extras.permitOrNull(), reason)
+                    okBundle(true)
+                }
+                METHOD_RELEASE_UNCERTAIN -> okBundle(
+                    handleUncertainRelease(extras, extras.string(KEY_REASON).ifBlank { "无法确认触点释放" }),
                 )
                 METHOD_RECOVER_INPUT -> {
                     val service = instance
@@ -357,75 +461,277 @@ class InputAccessibilityService : AccessibilityService() {
             }
         }
 
-        fun padHold(x: Int, y: Int): Boolean = call(METHOD_PAD_HOLD, pointBundle(x, y)) { it.padHold(x, y) }
-
-        fun padRelease(): Boolean = call(METHOD_PAD_RELEASE) { it.padRelease() }
-
-        fun buttonDown(id: String, x: Int, y: Int): Boolean {
-            return call(METHOD_BUTTON_DOWN, pointBundle(x, y).apply { putString(KEY_ID, id) }) {
-                it.buttonDown(id, x, y)
+        fun padHold(permit: InputPermit, x: Int, y: Int): DispatchReceipt {
+            return dispatchCall(permit, METHOD_PAD_HOLD, pointBundle(x, y)) { composer, granted ->
+                composer.padHold(granted, x, y)
             }
         }
 
-        fun buttonUp(id: String): Boolean {
-            return call(METHOD_BUTTON_UP, Bundle().apply { putString(KEY_ID, id) }) { it.buttonUp(id) }
-        }
-
-        fun tap(x: Int, y: Int, durationMs: Long): Boolean {
-            return call(METHOD_TAP, pointBundle(x, y).apply { putLong(KEY_DURATION, durationMs) }) {
-                it.tap(x, y, durationMs)
+        fun padRelease(permit: InputPermit): DispatchReceipt {
+            return dispatchCall(permit, METHOD_PAD_RELEASE, Bundle()) { composer, granted ->
+                composer.padRelease(granted)
             }
         }
 
-        fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
+        fun buttonDown(permit: InputPermit, id: String, x: Int, y: Int): DispatchReceipt {
+            val extras = pointBundle(x, y).apply { putString(KEY_ID, id) }
+            return dispatchCall(permit, METHOD_BUTTON_DOWN, extras) { composer, granted ->
+                composer.buttonDown(granted, id, x, y)
+            }
+        }
+
+        fun buttonUp(permit: InputPermit, id: String): DispatchReceipt {
+            val extras = Bundle().apply { putString(KEY_ID, id) }
+            return dispatchCall(permit, METHOD_BUTTON_UP, extras) { composer, granted ->
+                composer.buttonUp(granted, id)
+            }
+        }
+
+        fun tap(permit: InputPermit, x: Int, y: Int, durationMs: Long): DispatchReceipt {
+            val extras = pointBundle(x, y).apply { putLong(KEY_DURATION, durationMs) }
+            return dispatchCall(permit, METHOD_TAP, extras) { composer, granted ->
+                composer.tap(granted, x, y, durationMs)
+            }
+        }
+
+        fun swipe(
+            permit: InputPermit,
+            x1: Int,
+            y1: Int,
+            x2: Int,
+            y2: Int,
+            durationMs: Long,
+        ): DispatchReceipt {
             val extras = pointBundle(x1, y1).apply {
                 putInt(KEY_X2, x2)
                 putInt(KEY_Y2, y2)
                 putLong(KEY_DURATION, durationMs)
             }
-            return call(METHOD_SWIPE, extras) { it.swipe(x1, y1, x2, y2, durationMs) }
+            return dispatchCall(permit, METHOD_SWIPE, extras) { composer, granted ->
+                composer.swipe(granted, x1, y1, x2, y2, durationMs)
+            }
         }
 
-        fun dragBegin(x: Int, y: Int): Boolean = call(METHOD_DRAG_BEGIN, pointBundle(x, y)) { it.dragBegin(x, y) }
+        fun dragBegin(permit: InputPermit, x: Int, y: Int): DispatchReceipt {
+            return dispatchCall(permit, METHOD_DRAG_BEGIN, pointBundle(x, y)) { composer, granted ->
+                composer.dragBegin(granted, x, y)
+            }
+        }
 
-        fun pinch(centerX: Int, centerY: Int, startSpan: Int, endSpan: Int, durationMs: Long): Boolean {
+        fun pinch(
+            permit: InputPermit,
+            centerX: Int,
+            centerY: Int,
+            startSpan: Int,
+            endSpan: Int,
+            durationMs: Long,
+        ): DispatchReceipt {
             val extras = pointBundle(centerX, centerY).apply {
                 putInt(KEY_START_SPAN, startSpan)
                 putInt(KEY_END_SPAN, endSpan)
                 putLong(KEY_DURATION, durationMs)
             }
-            return call(METHOD_PINCH, extras) { it.pinch(centerX, centerY, startSpan, endSpan, durationMs) }
-        }
-
-        fun dragStep(x: Int, y: Int, durationMs: Long): Boolean {
-            return call(METHOD_DRAG_STEP, pointBundle(x, y).apply { putLong(KEY_DURATION, durationMs) }) {
-                it.dragStep(x, y, durationMs)
+            return dispatchCall(permit, METHOD_PINCH, extras) { composer, granted ->
+                composer.pinch(granted, centerX, centerY, startSpan, endSpan, durationMs)
             }
         }
 
-        fun dragEnd(): Boolean = call(METHOD_DRAG_END) { it.dragEnd() }
+        fun dragStep(permit: InputPermit, x: Int, y: Int, durationMs: Long): DispatchReceipt {
+            val extras = pointBundle(x, y).apply { putLong(KEY_DURATION, durationMs) }
+            return dispatchCall(permit, METHOD_DRAG_STEP, extras) { composer, granted ->
+                composer.dragStep(granted, x, y, durationMs)
+            }
+        }
 
-        fun releaseAllTouches(): Boolean = call(METHOD_RELEASE_ALL) { it.releaseAll() }
+        fun dragEnd(permit: InputPermit): DispatchReceipt {
+            return dispatchCall(permit, METHOD_DRAG_END, Bundle()) { composer, granted ->
+                composer.dragEnd(granted)
+            }
+        }
+
+        fun releaseBatch(scope: InputBatch): Boolean {
+            val localComposer = composer()
+            if (localComposer != null) {
+                return localComposer.releaseBatch(scope.connectionId, scope.batchId)
+            }
+            val bundle = remoteCall(METHOD_RELEASE_ALL, scopeBundle(scope))
+            if (bundle == null) {
+                markUncertainRelease(scope, "无法确认触点释放")
+                return false
+            }
+            return bundle.getBoolean(KEY_OK, false)
+        }
 
         /** ContentProvider 的 Binder 线程等待，不能把等待转发到无障碍主线程。 */
-        fun releaseAllTouchesAndWait(timeoutMs: Long): Boolean = call(
-            METHOD_RELEASE_ALL_AND_WAIT, Bundle().apply { putLong(KEY_DURATION, timeoutMs) },
-        ) { it.releaseAllAndWait(timeoutMs) }
-
-        private fun clickLocal(x: Int, y: Int, durationMs: Long): Boolean {
-            return composer()?.tap(x, y, durationMs) == true
+        fun releaseBatchAndWait(
+            scope: InputBatch,
+            timeoutMs: Long = InputSession.DEFAULT_CLEANUP_TIMEOUT_MS,
+        ): Boolean {
+            val localComposer = composer()
+            if (localComposer != null) {
+                return localComposer.releaseBatchAndWait(scope.connectionId, scope.batchId, timeoutMs)
+            }
+            val extras = scopeBundle(scope).apply { putLong(KEY_DURATION, timeoutMs) }
+            val bundle = remoteCall(METHOD_RELEASE_ALL_AND_WAIT, extras)
+            if (bundle == null) {
+                markUncertainRelease(scope, "无法确认触点释放")
+                return false
+            }
+            val ok = bundle.getBoolean(KEY_OK, false)
+            if (!ok) markUncertainRelease(scope, "触点释放未确认")
+            return ok
         }
 
         private fun composer(): GestureComposer? = instance?.composer
 
-        private fun call(
+        private fun openPermitLocal(task: InputTask, batchId: Long): PermitGrant {
+            val existing = permitAuthority.activePermit()
+            if (existing != null && existing.task == task && existing.batchId == batchId) {
+                return if (permitAuthority.validate(existing)) {
+                    PermitGrant(existing)
+                } else {
+                    PermitGrant(reason = "输入尚未恢复")
+                }
+            }
+            val activeComposer = composer() ?: return PermitGrant(reason = "无障碍未连接")
+            if (!activeComposer.canStartNewBatch()) {
+                return PermitGrant(reason = "触点尚未释放")
+            }
+            return permitAuthority.open(task, batchId)
+        }
+
+        private fun handleOpenPermit(extras: Bundle?): Bundle {
+            val task = parseTask(extras.string(KEY_TASK))
+                ?: return openPermitBundle(PermitGrant(reason = "未知输入任务"))
+            if (extras?.containsKey(KEY_BATCH_ID) != true) {
+                return openPermitBundle(PermitGrant(reason = "缺少操作批次"))
+            }
+            val batchId = extras.getLong(KEY_BATCH_ID)
+            val grant = openPermitLocal(task, batchId)
+            return openPermitBundle(grant)
+        }
+
+        private fun openPermitBundle(grant: PermitGrant): Bundle = Bundle().apply {
+            val permit = grant.permit
+            putBoolean(KEY_OK, permit != null)
+            if (permit != null) {
+                putString(KEY_CONNECTION_ID, permit.connectionId)
+                putLong(KEY_BATCH_ID, permit.batchId)
+                putString(KEY_TASK, permit.task.name)
+            } else {
+                putString(KEY_REASON, grant.reason)
+            }
+        }
+
+        private fun dispatchCall(
+            permit: InputPermit,
             method: String,
-            extras: Bundle? = null,
-            local: (GestureComposer) -> Boolean,
-        ): Boolean {
+            extras: Bundle,
+            local: (GestureComposer, InputPermit) -> DispatchReceipt,
+        ): DispatchReceipt {
+            extras.putString(KEY_CONNECTION_ID, permit.connectionId)
+            extras.putLong(KEY_BATCH_ID, permit.batchId)
+            extras.putString(KEY_TASK, permit.task.name)
             val localComposer = composer()
-            if (localComposer != null) return local(localComposer)
-            return remoteCall(method, extras)?.getBoolean(KEY_OK, false) == true
+            if (localComposer != null) return local(localComposer, permit)
+            val bundle = remoteCall(method, extras)
+            val receipt = parseReceipt(bundle?.getString(KEY_RECEIPT))
+            if (bundle == null || receipt == null) {
+                reportUnknown(permit, "手势派发结果未知")
+                return DispatchReceipt.UNKNOWN
+            }
+            return receipt
+        }
+
+        private fun handleDispatch(
+            extras: Bundle?,
+            block: (GestureComposer, InputPermit) -> DispatchReceipt,
+        ): Bundle {
+            val activeComposer = composer() ?: return receiptBundle(DispatchReceipt.NOT_ACCEPTED)
+            val permit = extras.permitOrNull() ?: return receiptBundle(DispatchReceipt.NOT_ACCEPTED)
+            val receipt = try {
+                block(activeComposer, permit)
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "接收手势请求失败", error)
+                permitAuthority.reportUnknown(permit, "手势派发结果未知")
+                DispatchReceipt.UNKNOWN
+            }
+            return receiptBundle(receipt)
+        }
+
+        private fun handleRelease(
+            extras: Bundle?,
+            wait: Boolean,
+            timeoutMs: Long = InputSession.DEFAULT_CLEANUP_TIMEOUT_MS,
+        ): Boolean {
+            val connection = extras?.getString(KEY_CONNECTION_ID) ?: return false
+            if (extras?.containsKey(KEY_BATCH_ID) != true) return false
+            if (!permitAuthority.allowsCleanup(connection)) return false
+            val activeComposer = composer() ?: return false
+            val batchId = extras.getLong(KEY_BATCH_ID)
+            return if (wait) {
+                activeComposer.releaseBatchAndWait(connection, batchId, timeoutMs)
+            } else {
+                activeComposer.releaseBatch(connection, batchId)
+            }
+        }
+
+        private fun handleUncertainRelease(extras: Bundle?, reason: String): Boolean {
+            val connection = extras?.getString(KEY_CONNECTION_ID) ?: return false
+            if (!permitAuthority.allowsCleanup(connection)) return false
+            permitAuthority.revokeActive()
+            touchSafety.requireRecovery(touchSafety.currentEpoch(), reason)
+            return true
+        }
+
+        private fun markUncertainRelease(scope: InputBatch, reason: String): Boolean {
+            val extras = scopeBundle(scope).apply { putString(KEY_REASON, reason) }
+            val bundle = remoteCall(METHOD_RELEASE_UNCERTAIN, extras)
+            if (bundle != null) return bundle.getBoolean(KEY_OK, false)
+            touchSafety.requireRecovery(touchSafety.currentEpoch(), reason)
+            return false
+        }
+
+        private fun receiptBundle(receipt: DispatchReceipt): Bundle = Bundle().apply {
+            putBoolean(KEY_OK, receipt == DispatchReceipt.ACCEPTED)
+            putString(KEY_RECEIPT, receipt.name)
+        }
+
+        private fun permitBundle(permit: InputPermit): Bundle = Bundle().apply {
+            putString(KEY_CONNECTION_ID, permit.connectionId)
+            putLong(KEY_BATCH_ID, permit.batchId)
+            putString(KEY_TASK, permit.task.name)
+        }
+
+        private fun scopeBundle(scope: InputBatch): Bundle = Bundle().apply {
+            putString(KEY_CONNECTION_ID, scope.connectionId)
+            putLong(KEY_BATCH_ID, scope.batchId)
+        }
+
+        private fun Bundle?.permitOrNull(): InputPermit? {
+            if (this == null) return null
+            val connection = getString(KEY_CONNECTION_ID)?.takeIf { it.isNotBlank() } ?: return null
+            if (!containsKey(KEY_BATCH_ID)) return null
+            val task = parseTask(getString(KEY_TASK)) ?: return null
+            return InputPermit(connection, getLong(KEY_BATCH_ID), task)
+        }
+
+        private fun parseTask(value: String?): InputTask? {
+            if (value.isNullOrBlank()) return null
+            return try {
+                InputTask.valueOf(value)
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+        }
+
+        private fun parseReceipt(value: String?): DispatchReceipt? {
+            if (value.isNullOrBlank()) return null
+            return try {
+                DispatchReceipt.valueOf(value)
+            } catch (_: IllegalArgumentException) {
+                null
+            }
         }
 
         private fun okBundle(ok: Boolean): Bundle = Bundle().apply { putBoolean(KEY_OK, ok) }

@@ -28,6 +28,7 @@ import com.bettergi.pocket.pathing.PathingLayout
 import com.bettergi.pocket.pathing.ui.PathingWindow
 import com.bettergi.pocket.pathing.PathingPreflight
 import com.bettergi.pocket.pathing.executor.ScreenCaptureFrameSource
+import com.bettergi.pocket.pathing.input.AccessibilityTouchClient
 import com.bettergi.pocket.pathing.input.PassthroughTouchClient
 import com.bettergi.pocket.pathing.map.MapManager
 import com.bettergi.pocket.pathing.settings.PathingRouteStore
@@ -144,7 +145,9 @@ class TriggerForegroundService : Service() {
             loadRoutes = { pathingRouteStore.readRoutes() },
             vision = phoneHud ?: UnavailablePathingVision,
             bigMap = phoneHud ?: UnavailableBigMapUi,
-            touch = PassthroughTouchClient(overlayController),
+            touchFactory = { session ->
+                PassthroughTouchClient(overlayController, AccessibilityTouchClient(session))
+            },
             onProgress = { overlayController.updateProgress(it) },
             requestRecovery = { BuildConfig.DEBUG && debugRecoveryRequested.compareAndSet(true, false) },
         )

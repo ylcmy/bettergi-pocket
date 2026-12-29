@@ -2,6 +2,10 @@ package com.bettergi.pocket.pathing
 
 import android.os.Build
 import com.bettergi.pocket.input.InputAccessibilityService
+import com.bettergi.pocket.input.InputSession
+import com.bettergi.pocket.input.InputTask
+import com.bettergi.pocket.input.MainInputChannel
+import com.bettergi.pocket.input.sharedInputChannel
 import com.bettergi.pocket.pathing.executor.LocationReadout
 import com.bettergi.pocket.pathing.executor.LocationReadoutChecks
 import com.bettergi.pocket.pathing.executor.PathExecutor
@@ -39,7 +43,9 @@ class PathingController(
     private val captureSize: () -> Pair<Int, Int>? = { null },
     private val pathingSettings: () -> PathingSettings = { PathingSettings() },
     private val loadRoutes: () -> List<PathingRouteSource> = { emptyList() },
-    private val touch: TouchClient = AccessibilityTouchClient,
+    private val inputChannel: MainInputChannel = sharedInputChannel,
+    private val touchFactory: (InputSession) -> TouchClient = { AccessibilityTouchClient(it) },
+    private val touch: TouchClient? = null,
     private val vision: PathingVision = UnavailablePathingVision,
     private val bigMap: BigMapUi = UnavailableBigMapUi,
     private val partyAssets: android.content.res.AssetManager? = null,
@@ -49,6 +55,9 @@ class PathingController(
     private val lock = Any()
     private var runtime: PathingRuntime? = null
     private var worker: Thread? = null
+
+    @Volatile
+    private var activeSession: InputSession? = null
 
     private var job = Job.None
     private var routeAfterReadout = false
@@ -225,8 +234,23 @@ class PathingController(
         onStatus("正在释放触点…")
         val thread = Thread({
             var outcome: String? = null
+            var session: InputSession? = null
+            var runTouch: TouchClient? = touch
             try {
-                if (!touch.releaseAllAndWait()) throw TouchReleaseException()
+                session = inputChannel.open(InputTask.PATHING)
+                if (session == null) {
+                    outcome = "无法取得输入许可"
+                    log(outcome)
+                    return@Thread
+                }
+                activeSession = session
+                if (runtime.cancelled || !session.isActive()) {
+                    outcome = runtime.stopReason ?: "路线已取消"
+                    return@Thread
+                }
+                val activeTouch = runTouch ?: touchFactory(session)
+                runTouch = activeTouch
+                if (!activeTouch.releaseAllAndWait()) throw TouchReleaseException()
                 runtime.delay(0)
                 log("任务开始前已释放触点")
                 onStatus("正在读取路线…")
@@ -237,7 +261,7 @@ class PathingController(
                     log(outcome)
                     return@Thread
                 }
-                val input = GameInput(layout, size.first, size.second, touch)
+                val input = GameInput(layout, size.first, size.second, activeTouch)
                 val locator = MiniMapLocator(layout.miniMap!!)
                 val points = try {
                     TpCatalog.load(com.bettergi.pocket.pathing.map.MapManager.assets!!)
@@ -306,10 +330,12 @@ class PathingController(
                     log("地图追踪已停止：$it")
                     outcome = it
                 }
-                if (!touch.releaseAllAndWait()) {
+                val closed = session?.cancelAndWait() ?: runTouch?.releaseAllAndWait() ?: true
+                if (!closed) {
                     outcome = TouchReleaseException().message
                     log(outcome ?: "触点释放未确认")
                 }
+                activeSession = null
                 Navigation.release()
                 TaskGate.exclusiveRunning = false
                 job = Job.None
@@ -363,6 +389,7 @@ class PathingController(
     }
 
     private fun stopLocked() {
+        activeSession?.cancel()
         runtime?.cancel()
         worker?.interrupt()
     }
