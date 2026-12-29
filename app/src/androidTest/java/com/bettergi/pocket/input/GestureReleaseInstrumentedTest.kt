@@ -2,6 +2,7 @@ package com.bettergi.pocket.input
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -35,14 +36,16 @@ class GestureReleaseInstrumentedTest {
         val callback: AccessibilityService.GestureResultCallback,
     )
 
-    private inner class Harness {
+    private inner class Harness(val safety: TouchSafetyState = TouchSafetyState()) {
         val pending = ArrayDeque<Dispatch>()
         var accept = true
+        var failure: RuntimeException? = null
         val composer = onMain {
-            GestureComposer(Handler(Looper.getMainLooper())) { gesture, callback, _ ->
+            GestureComposer(Handler(Looper.getMainLooper()), { gesture, callback, _ ->
+                failure?.let { throw it }
                 if (accept) pending.addLast(Dispatch(gesture, callback!!))
                 accept
-            }
+            }, safety)
         }
 
         fun finish(cancel: Boolean = false) {
@@ -71,6 +74,19 @@ class GestureReleaseInstrumentedTest {
             }
             instrumentation.waitForIdleSync()
             return task
+        }
+
+        fun prepareBudgetOverflow() {
+            onMain {
+                assertTrue(composer.padHold(100, 100))
+                assertTrue(composer.dragBegin(400, 400))
+            }
+            finish()
+            finish()
+            repeat(6) {
+                onMain { assertTrue(composer.tap(700, 700, 30)) }
+                finish()
+            }
         }
     }
 
@@ -129,6 +145,319 @@ class GestureReleaseInstrumentedTest {
         }
         h.finish()
         val release = h.release()
+        h.finish()
+        assertTrue(release.get(1, TimeUnit.SECONDS))
+        onMain { assertFalse(h.composer.hasHold()) }
+    }
+
+    @Test
+    fun cancelledOldLiftRejectsPendingSameIdPress() {
+        val h = Harness()
+        onMain { assertTrue(h.composer.padHold(100, 100)) }
+        h.finish()
+        onMain {
+            assertTrue(h.composer.padRelease())
+            assertTrue(h.composer.padHold(200, 200))
+        }
+        assertEquals(1, h.pending.size)
+        h.finish(cancel = true)
+        instrumentation.waitForIdleSync()
+        onMain {
+            assertTrue("旧抬手取消后不能自动补发新按下", h.pending.isEmpty())
+            assertFalse(h.composer.padHold(300, 300))
+            assertFalse(h.composer.tap(300, 300, 50))
+        }
+    }
+
+    @Test
+    fun recoveryLockPersistsAcrossComposerRebuildAndOldCallbackDoesNotAffectNewBatch() {
+        val safety = TouchSafetyState()
+        val first = Harness(safety)
+        onMain {
+            assertTrue(first.composer.padHold(100, 100))
+            first.composer.onConnectionLost()
+            assertTrue(first.composer.manualRecoveryRequired())
+            assertFalse(first.composer.tap(200, 200, 50))
+        }
+        val second = Harness(safety)
+        onMain {
+            assertTrue("重建对象不能清除锁定", second.composer.manualRecoveryRequired())
+            assertFalse(second.composer.tap(200, 200, 50))
+            assertTrue(second.composer.recoverInput())
+            assertFalse(second.composer.manualRecoveryRequired())
+            assertTrue(second.composer.tap(300, 300, 50))
+        }
+        assertEquals(1, second.pending.size)
+        first.finish()
+        instrumentation.waitForIdleSync()
+        onMain {
+            assertFalse(second.composer.manualRecoveryRequired())
+            assertEquals("旧连接回调不能影响新批次", 1, second.pending.size)
+        }
+        second.finish()
+        onMain {
+            assertTrue(second.pending.isEmpty())
+            assertFalse(second.composer.manualRecoveryRequired())
+        }
+    }
+
+    @Test
+    fun normalDisconnectWhileConfirmedIdleDoesNotRequireRecovery() {
+        val safety = TouchSafetyState()
+        val first = Harness(safety)
+        onMain { first.composer.onConnectionLost() }
+        assertFalse(safety.snapshot().manualRecoveryRequired)
+        val second = Harness(safety)
+        onMain { assertTrue(second.composer.tap(200, 200, 50)) }
+        second.finish()
+        onMain { assertTrue(second.pending.isEmpty()) }
+    }
+
+    @Test
+    fun rebuiltComposerCannotConfirmUnknownReleaseFromEmptyTouchTable() {
+        val safety = TouchSafetyState()
+        assertTrue(safety.requireRecovery(0L, "等待抬手超时"))
+        val h = Harness(safety)
+        assertFalse(h.release().get(1, TimeUnit.SECONDS))
+        onMain {
+            assertTrue(h.composer.manualRecoveryRequired())
+            assertFalse(h.composer.releaseConfirmed())
+            assertFalse(h.composer.tap(300, 300, 30))
+            assertTrue(h.composer.recoverInput())
+            assertTrue(h.composer.tap(300, 300, 30))
+        }
+        h.finish()
+    }
+
+    @Test
+    fun safetyStatePersistsLockAndLateReleaseUntilExplicitRecovery() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val prefs = context.getSharedPreferences("touch_safety_test", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        try {
+            val first = TouchSafetyState()
+            first.attachStorage(prefs)
+            assertTrue(first.requireRecovery(0L, "等待抬手超时"))
+            first.recordRelease(0L, true)
+            assertTrue(first.snapshot().manualRecoveryRequired)
+            assertTrue(first.snapshot().releaseConfirmed)
+
+            val rebuilt = TouchSafetyState()
+            rebuilt.attachStorage(prefs)
+            assertTrue(rebuilt.snapshot().manualRecoveryRequired)
+            assertEquals("等待抬手超时", rebuilt.snapshot().reason)
+            assertTrue(rebuilt.snapshot().releaseConfirmed)
+            assertNull("旧批次不能清除新状态的锁定", rebuilt.recover(1L))
+            assertTrue(rebuilt.snapshot().manualRecoveryRequired)
+            assertEquals(1L, rebuilt.recover(0L))
+
+            val afterRecovery = TouchSafetyState()
+            afterRecovery.attachStorage(prefs)
+            assertFalse(afterRecovery.snapshot().manualRecoveryRequired)
+            assertTrue(afterRecovery.snapshot().releaseConfirmed)
+        } finally {
+            prefs.edit().clear().commit()
+        }
+    }
+
+    @Test
+    fun externalCancelOfHeldTouchLocksInputWithoutRebuilding() {
+        val h = Harness()
+        onMain {
+            assertTrue(h.composer.padHold(100, 100))
+            assertTrue(h.composer.dragBegin(400, 400))
+        }
+        h.finish()
+        onMain { assertTrue(h.composer.dragStep(450, 450, 40)) }
+        h.finish(cancel = true)
+        instrumentation.waitForIdleSync()
+        onMain {
+            assertTrue("系统取消不能自动重建持续触点", h.pending.isEmpty())
+            assertTrue(h.composer.manualRecoveryRequired())
+            assertEquals("手势被系统取消", h.composer.manualRecoveryReason())
+            assertFalse(h.composer.padHold(200, 200))
+            assertFalse(h.composer.tap(300, 300, 50))
+        }
+        val replacement = Harness(h.safety)
+        onMain {
+            assertTrue("重建对象不能绕过取消锁定", replacement.composer.manualRecoveryRequired())
+            assertFalse(replacement.composer.tap(300, 300, 50))
+        }
+    }
+
+    @Test
+    fun rejectedBudgetRebuildLocksInputAndNeverCreatesFreshDown() {
+        val h = Harness()
+        h.prepareBudgetOverflow()
+        onMain { h.accept = false }
+        onMain { assertFalse(h.composer.tap(700, 700, 30)) }
+        instrumentation.waitForIdleSync()
+        onMain {
+            assertTrue(h.pending.isEmpty())
+            assertTrue(h.composer.hasHold())
+            assertTrue(h.composer.manualRecoveryRequired())
+            assertEquals("预算重建被拒绝", h.composer.manualRecoveryReason())
+            assertFalse(h.composer.padHold(200, 200))
+            assertFalse(h.composer.tap(800, 800, 30))
+            h.accept = true
+        }
+        val cleanup = h.release()
+        val lift = h.pending.single().gesture
+        assertEquals(2, lift.strokeCount)
+        for (index in 0..1) assertFalse(lift.getStroke(index).willContinue())
+        h.finish()
+        assertTrue(cleanup.get(1, TimeUnit.SECONDS))
+        onMain {
+            assertFalse(h.composer.hasHold())
+            assertTrue(h.composer.manualRecoveryRequired())
+            assertTrue(h.composer.recoverInput())
+            assertTrue(h.composer.tap(800, 800, 30))
+        }
+        h.finish()
+    }
+
+    @Test
+    fun cancelledBudgetRebuildLocksInputAndDoesNotResumeHoldsOrTap() {
+        val h = Harness()
+        h.prepareBudgetOverflow()
+        onMain { assertTrue(h.composer.tap(700, 700, 30)) }
+        val lift = h.pending.single().gesture
+        assertEquals(2, lift.strokeCount)
+        for (index in 0..1) assertFalse(lift.getStroke(index).willContinue())
+        h.finish(cancel = true)
+        instrumentation.waitForIdleSync()
+        onMain {
+            assertTrue(h.pending.isEmpty())
+            assertTrue(h.composer.hasHold())
+            assertTrue(h.composer.manualRecoveryRequired())
+            assertEquals("预算重建被取消", h.composer.manualRecoveryReason())
+            assertFalse(h.composer.releaseConfirmed())
+            assertFalse(h.composer.tap(800, 800, 30))
+            assertFalse(h.composer.padHold(200, 200))
+        }
+        assertFalse(h.release().get(1, TimeUnit.SECONDS))
+        val replacement = Harness(h.safety)
+        onMain {
+            assertTrue(replacement.composer.manualRecoveryRequired())
+            assertFalse(replacement.composer.tap(800, 800, 30))
+        }
+    }
+
+    @Test
+    fun repeatedBudgetRebuildsResumeOnlyCurrentHoldsAndTriggeringTaps() {
+        val h = Harness()
+        h.prepareBudgetOverflow()
+        var rebuilds = 0
+        repeat(12) {
+            onMain { assertTrue(h.composer.tap(700, 700, 30)) }
+            val next = h.pending.single().gesture
+            if (next.strokeCount == 2) {
+                for (index in 0..1) assertFalse(next.getStroke(index).willContinue())
+                h.finish()
+                val resumed = h.pending.single().gesture
+                assertEquals("重建结束后应恢复两个持续触点和触发重建的点按", 3, resumed.strokeCount)
+                assertTrue(resumed.getStroke(0).willContinue())
+                assertTrue(resumed.getStroke(1).willContinue())
+                assertFalse(resumed.getStroke(2).willContinue())
+                h.finish()
+                rebuilds += 1
+            } else {
+                assertEquals(3, next.strokeCount)
+                h.finish()
+            }
+        }
+        assertTrue("长序列应多次触发预算重建", rebuilds >= 2)
+        val release = h.release()
+        val lift = h.pending.single().gesture
+        assertEquals(2, lift.strokeCount)
+        for (index in 0..1) assertFalse(lift.getStroke(index).willContinue())
+        h.finish()
+        assertTrue(release.get(1, TimeUnit.SECONDS))
+        onMain {
+            assertTrue(h.pending.isEmpty())
+            assertFalse(h.composer.hasHold())
+        }
+    }
+
+    @Test
+    fun repeatedReleaseRequestsMergeOntoOneLift() {
+        val h = Harness()
+        onMain { assertTrue(h.composer.padHold(100, 100)) }
+        val first = h.release()
+        val second = h.release()
+        assertFalse(first.isDone)
+        assertFalse(second.isDone)
+        assertEquals(1, h.pending.size)
+        h.finish()
+        assertEquals(1, h.pending.size)
+        val lift = h.pending.single().gesture
+        assertFalse(lift.getStroke(0).willContinue())
+        h.finish()
+        assertTrue(first.get(1, TimeUnit.SECONDS))
+        assertTrue(second.get(1, TimeUnit.SECONDS))
+        onMain {
+            assertTrue(h.pending.isEmpty())
+            assertFalse(h.composer.hasHold())
+            assertTrue(h.composer.tap(300, 300, 30))
+        }
+        h.finish()
+    }
+
+    @Test
+    fun rejectedFreshHoldDoesNotCountAsHoldOrRequireRecovery() {
+        val h = Harness()
+        onMain {
+            h.accept = false
+            assertFalse(h.composer.padHold(100, 100))
+            assertFalse(h.composer.hasHold())
+            assertFalse(h.composer.manualRecoveryRequired())
+            h.accept = true
+            assertTrue(h.composer.tap(300, 300, 30))
+        }
+        h.finish()
+        onMain { assertTrue(h.pending.isEmpty()) }
+    }
+
+    @Test
+    fun throwingDispatchWithHeldTouchLocksInsteadOfCrashing() {
+        val h = Harness()
+        onMain { assertTrue(h.composer.padHold(100, 100)) }
+        h.finish()
+        onMain {
+            h.failure = IllegalStateException("dispatch failed")
+            assertFalse(h.composer.padHold(150, 150))
+            assertTrue(h.composer.manualRecoveryRequired())
+            assertEquals("手势派发被拒绝", h.composer.manualRecoveryReason())
+            assertFalse(h.composer.tap(300, 300, 30))
+        }
+    }
+
+    @Test
+    fun repressAndReleaseDuringBudgetRebuildResumeOnlyRequestedHolds() {
+        val h = Harness()
+        h.prepareBudgetOverflow()
+        onMain { assertTrue(h.composer.tap(700, 700, 30)) }
+        assertTrue(h.pending.single().gesture.strokeCount == 2)
+        onMain {
+            assertTrue(h.composer.padRelease())
+            assertTrue(h.composer.padHold(250, 250))
+            assertTrue(h.composer.tap(800, 800, 30))
+        }
+        h.finish()
+        val resumed = h.pending.single().gesture
+        assertEquals(3, resumed.strokeCount)
+        assertTrue(resumed.getStroke(0).willContinue())
+        assertTrue(resumed.getStroke(1).willContinue())
+        assertFalse(resumed.getStroke(2).willContinue())
+        val bounds = android.graphics.RectF()
+        resumed.getStroke(1).path.computeBounds(bounds, true)
+        assertEquals(250f, bounds.left)
+        h.finish()
+        h.finish()
+        val release = h.release()
+        val lift = h.pending.single().gesture
+        assertEquals(2, lift.strokeCount)
+        for (index in 0..1) assertFalse(lift.getStroke(index).willContinue())
         h.finish()
         assertTrue(release.get(1, TimeUnit.SECONDS))
         onMain { assertFalse(h.composer.hasHold()) }
@@ -240,6 +569,9 @@ class GestureReleaseInstrumentedTest {
         onMain {
             assertTrue(h.pending.isEmpty())
             assertFalse(h.composer.tap(300, 300, 50))
+            assertTrue(h.composer.manualRecoveryRequired())
+            assertEquals("抬手被取消", h.composer.manualRecoveryReason())
+            assertFalse(h.composer.releaseConfirmed())
         }
     }
 
@@ -252,6 +584,8 @@ class GestureReleaseInstrumentedTest {
         assertFalse(h.release().get(1, TimeUnit.SECONDS))
         onMain {
             assertTrue(h.composer.hasHold())
+            assertTrue(h.composer.manualRecoveryRequired())
+            assertEquals("抬手派发被拒绝", h.composer.manualRecoveryReason())
             assertFalse(h.composer.padHold(200, 200))
             h.accept = true
         }
@@ -259,11 +593,18 @@ class GestureReleaseInstrumentedTest {
         assertFalse(retry.isDone)
         h.finish()
         assertTrue(retry.get(1, TimeUnit.SECONDS))
-        onMain { assertFalse(h.composer.hasHold()) }
+        onMain {
+            assertFalse(h.composer.hasHold())
+            assertTrue("清理重试不能自动解除人工恢复", h.composer.manualRecoveryRequired())
+            assertFalse(h.composer.tap(300, 300, 50))
+            assertTrue(h.composer.recoverInput())
+            assertTrue(h.composer.tap(300, 300, 50))
+        }
+        h.finish()
     }
 
     @Test
-    fun timeoutBlocksNewInputUntilLateLiftCompletion() {
+    fun timeoutStaysLockedAfterLateLiftUntilExplicitRecovery() {
         val h = Harness()
         onMain { assertTrue(h.composer.padHold(100, 100)) }
         h.finish()
@@ -271,11 +612,24 @@ class GestureReleaseInstrumentedTest {
         instrumentation.waitForIdleSync()
         onMain {
             assertTrue(h.composer.hasHold())
+            assertTrue(h.composer.manualRecoveryRequired())
+            assertEquals("等待抬手超时", h.composer.manualRecoveryReason())
+            assertFalse(h.composer.releaseConfirmed())
             assertFalse(h.composer.tap(300, 300, 50))
         }
         h.finish()
+        instrumentation.waitForIdleSync()
         assertTrue(h.release().get(1, TimeUnit.SECONDS))
-        onMain { assertFalse(h.composer.hasHold()) }
+        onMain {
+            assertFalse(h.composer.hasHold())
+            assertTrue("迟到成功只更新释放状态", h.composer.releaseConfirmed())
+            assertTrue("迟到成功不能解除人工恢复锁定", h.composer.manualRecoveryRequired())
+            assertFalse(h.composer.tap(300, 300, 50))
+            assertTrue(h.composer.recoverInput())
+            assertFalse(h.composer.manualRecoveryRequired())
+            assertTrue(h.composer.tap(300, 300, 50))
+        }
+        h.finish()
     }
 
     @Test
@@ -298,5 +652,11 @@ class GestureReleaseInstrumentedTest {
         h.finish(cancel = true)
         assertFalse(release.get(1, TimeUnit.SECONDS))
         assertFalse(h.release().get(1, TimeUnit.SECONDS))
+        instrumentation.waitForIdleSync()
+        onMain {
+            assertTrue(h.composer.manualRecoveryRequired())
+            assertEquals("抬手被取消", h.composer.manualRecoveryReason())
+            assertFalse(h.composer.releaseConfirmed())
+        }
     }
 }

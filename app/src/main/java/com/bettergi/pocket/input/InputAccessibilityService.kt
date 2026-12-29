@@ -16,11 +16,14 @@ import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
 import com.bettergi.pocket.genshin.GenshinPackages
 
+data class InputRecoveryState(val required: Boolean, val reason: String?)
+
 class InputAccessibilityService : AccessibilityService() {
     private var composer: GestureComposer? = null
 
     override fun onServiceConnected() {
-        composer = GestureComposer(this)
+        composer = GestureComposer(this, Handler(Looper.getMainLooper()), touchSafety)
+        touchSafety.onChange = { notifyStateChanged() }
         instance = this
         Log.i(TAG, "accessibility service connected")
         notifyStateChanged()
@@ -49,7 +52,8 @@ class InputAccessibilityService : AccessibilityService() {
 
     private fun clearInstance() {
         if (instance === this) {
-            composer?.releaseAll()
+            composer?.onConnectionLost()
+            touchSafety.onChange = null
             composer = null
             instance = null
             lastAppPackage = null
@@ -83,8 +87,11 @@ class InputAccessibilityService : AccessibilityService() {
         private const val METHOD_DRAG_END = "drag.end"
         private const val METHOD_RELEASE_ALL = "releaseAll"
         private const val METHOD_RELEASE_ALL_AND_WAIT = "releaseAllAndWait"
+        private const val METHOD_RECOVER_INPUT = "recoverInput"
         private const val KEY_CONNECTED = "connected"
         private const val KEY_LAST_PACKAGE = "last_package"
+        private const val KEY_RECOVERY_REQUIRED = "recovery_required"
+        private const val KEY_RECOVERY_REASON = "recovery_reason"
         private const val KEY_X = "x"
         private const val KEY_Y = "y"
         private const val KEY_X2 = "x2"
@@ -98,6 +105,8 @@ class InputAccessibilityService : AccessibilityService() {
         @Volatile
         private var instance: InputAccessibilityService? = null
 
+        internal val touchSafety = TouchSafetyState()
+
         @Volatile
         private var lastAppPackage: String? = null
 
@@ -109,6 +118,7 @@ class InputAccessibilityService : AccessibilityService() {
 
         private const val USAGE_CACHE_MS = 1000L
         private const val USAGE_LOOKBACK_MS = 6 * 60 * 60 * 1000L
+        private const val SAFETY_PREFS = "input_touch_safety"
 
         @Volatile
         private var appContext: Context? = null
@@ -125,7 +135,36 @@ class InputAccessibilityService : AccessibilityService() {
         )
 
         fun attach(context: Context) {
-            appContext = context.applicationContext
+            val app = context.applicationContext
+            appContext = app
+            touchSafety.attachStorage(
+                app.getSharedPreferences(SAFETY_PREFS, Context.MODE_PRIVATE),
+            )
+        }
+
+        fun inputRecoveryState(): InputRecoveryState {
+            if (instance != null) {
+                val snapshot = touchSafety.snapshot()
+                return InputRecoveryState(snapshot.manualRecoveryRequired, snapshot.reason)
+            }
+            val status = remoteStatus()
+            if (status != null) {
+                return InputRecoveryState(
+                    required = status.getBoolean(KEY_RECOVERY_REQUIRED, false),
+                    reason = status.getString(KEY_RECOVERY_REASON),
+                )
+            }
+            val snapshot = touchSafety.snapshot()
+            return InputRecoveryState(snapshot.manualRecoveryRequired, snapshot.reason)
+        }
+
+        fun recoverInput(): Boolean {
+            if (appContext == null) return false
+            val local = instance
+            if (local != null) {
+                return local.composer?.recoverInput() == true
+            }
+            return remoteCall(METHOD_RECOVER_INPUT)?.getBoolean(KEY_OK, false) == true
         }
 
         fun isConnected(): Boolean {
@@ -263,8 +302,11 @@ class InputAccessibilityService : AccessibilityService() {
         fun handleBridgeCall(method: String, extras: Bundle?): Bundle {
             return when (method) {
                 METHOD_STATUS -> Bundle().apply {
+                    val safety = touchSafety.snapshot()
                     putBoolean(KEY_CONNECTED, instance != null)
                     putString(KEY_LAST_PACKAGE, lastAppPackage)
+                    putBoolean(KEY_RECOVERY_REQUIRED, safety.manualRecoveryRequired)
+                    putString(KEY_RECOVERY_REASON, safety.reason)
                 }
                 METHOD_CLICK -> okBundle(
                     clickLocal(
@@ -306,6 +348,11 @@ class InputAccessibilityService : AccessibilityService() {
                 METHOD_RELEASE_ALL_AND_WAIT -> okBundle(
                     composer()?.releaseAllAndWait(extras.long(KEY_DURATION, 3000L)) == true,
                 )
+                METHOD_RECOVER_INPUT -> {
+                    val service = instance
+                    val ok = service?.composer?.recoverInput() == true
+                    okBundle(ok)
+                }
                 else -> Bundle()
             }
         }

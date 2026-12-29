@@ -53,6 +53,7 @@ import com.bettergi.pocket.genshin.GenshinLaunchResult
 import com.bettergi.pocket.genshin.GenshinLauncher
 import com.bettergi.pocket.input.AccessibilityServiceHealth
 import com.bettergi.pocket.input.InputAccessibilityService
+import com.bettergi.pocket.input.InputRecoveryState
 import com.bettergi.pocket.settings.TriggerSettings
 import com.bettergi.pocket.settings.TriggerSettingsRepository
 import java.text.SimpleDateFormat
@@ -64,6 +65,9 @@ class OverlayWindowController(
     private val settingsRepository: TriggerSettingsRepository,
     private val genshinLauncher: GenshinLauncher = GenshinLauncher(context),
     private val onExit: () -> Unit = {},
+    private val inputRecoveryState: () -> InputRecoveryState = { InputAccessibilityService.inputRecoveryState() },
+    private val accessibilityHealth: () -> AccessibilityServiceHealth.State = { InputAccessibilityService.health(context) },
+    private val recoverInput: () -> Boolean = { InputAccessibilityService.recoverInput() },
 ) : AutoSkipEvents {
     private var themedContext = OverlayUi.context(context)
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -129,6 +133,7 @@ class OverlayWindowController(
     var onPathingStart: (() -> Boolean)? = null
     var onPathingOpen: (() -> Unit)? = null
     var onPathingStop: (() -> Unit)? = null
+    var onInputRecovered: (() -> Unit)? = null
     private var pathingStart: ImageButton? = null
     private var routeRunning = false
     private var readoutRunning = false
@@ -202,8 +207,9 @@ class OverlayWindowController(
         statusDot = root.findViewById(R.id.overlay_status_dot)
         statusText = root.findViewById<TextView>(R.id.overlay_status_text).also { text ->
             text.setOnClickListener {
-                if (InputAccessibilityService.health(themedContext) != AccessibilityServiceHealth.State.CONNECTED)
+                if (accessibilityHealth() != AccessibilityServiceHealth.State.CONNECTED)
                     InputAccessibilityService.ensureEnabled(themedContext)
+                else if (inputRecoveryState().required) expandStatusBar()
                 else if (routeRunning || readoutRunning) expandStatusBar()
             }
         }
@@ -251,7 +257,19 @@ class OverlayWindowController(
         root.findViewById<View>(R.id.overlay_bilibili).setOnClickListener { openBilibiliSpace() }
         root.findViewById<View>(R.id.overlay_exit).setOnClickListener { exitAssistant() }
         root.findViewById<TextView>(R.id.overlay_warning_action).setOnClickListener {
-            if (InputAccessibilityService.health(themedContext) != AccessibilityServiceHealth.State.CONNECTED)
+            if (inputRecoveryState().required) {
+                if (accessibilityHealth() != AccessibilityServiceHealth.State.CONNECTED) {
+                    InputAccessibilityService.ensureEnabled(
+                        themedContext,
+                        "请重新连接无障碍服务并确认触控正常",
+                    )
+                } else if (recoverInput()) {
+                    onInputRecovered?.invoke()
+                    refreshStatus()
+                }
+                return@setOnClickListener
+            }
+            if (accessibilityHealth() != AccessibilityServiceHealth.State.CONNECTED)
                 InputAccessibilityService.ensureEnabled(themedContext)
             else { captureInterrupted = false; settingsRepository.setScreenShareEnabled(true) }
         }
@@ -803,10 +821,13 @@ class OverlayWindowController(
     private fun refreshStatus() {
         val enabled = settingsRepository.get().screenShareEnabled
         val talking = isTalking()
-        val a11yHealth = InputAccessibilityService.health(themedContext)
+        val a11yHealth = accessibilityHealth()
+        val recovery = inputRecoveryState()
+        val recoveryRequired = recovery.required
         val a11yDisconnected = a11yWarningReady && a11yHealth == AccessibilityServiceHealth.State.DISCONNECTED
         val a11yUnavailable = a11yWarningReady && a11yHealth != AccessibilityServiceHealth.State.CONNECTED
         val colorRes = when {
+            recoveryRequired -> R.color.overlay_status_warn
             a11yDisconnected -> R.color.overlay_status_warn
             talking -> R.color.overlay_status_on
             enabled -> R.color.overlay_status_on
@@ -818,6 +839,7 @@ class OverlayWindowController(
                 DrawableCompat.setTint(DrawableCompat.wrap(drawable).mutate(), color)
             }
         statusText?.text = when {
+            recoveryRequired -> "需人工恢复"
             a11yUnavailable -> "无障碍异常"
             routeRunning -> progress?.let { "路线 ${it.index}/${it.total}" } ?: "路线执行中"
             readoutRunning -> "坐标显示中"
@@ -826,13 +848,44 @@ class OverlayWindowController(
             else -> "未共享"
         }
         statusText?.setTextColor(ContextCompat.getColor(themedContext, when {
+            recoveryRequired -> R.color.pocket_warning
             a11yUnavailable -> R.color.pocket_warning
             routeRunning || readoutRunning -> R.color.pocket_primary
             talking || enabled -> R.color.pocket_success
             else -> R.color.pocket_text_secondary
         }))
-        rootView?.findViewById<View>(R.id.overlay_warning)?.visibility = if (a11yUnavailable || captureInterrupted) View.VISIBLE else View.GONE
-        rootView?.findViewById<TextView>(R.id.overlay_warning_text)?.text = if (a11yUnavailable) "无障碍未连接" else "屏幕共享被中断"
+        val warning = rootView?.findViewById<View>(R.id.overlay_warning)
+        val warningText = rootView?.findViewById<TextView>(R.id.overlay_warning_text)
+        val warningAction = rootView?.findViewById<TextView>(R.id.overlay_warning_action)
+        when {
+            recoveryRequired -> {
+                val reason = recovery.reason ?: "无法确认触点已松开"
+                warning?.visibility = View.VISIBLE
+                warningText?.text = if (a11yHealth == AccessibilityServiceHealth.State.CONNECTED) {
+                    "需要人工恢复：$reason。请确认触控正常后点右侧恢复输入"
+                } else {
+                    "触点释放未确认：$reason。请重新连接无障碍服务并确认触控正常"
+                }
+                warningAction?.text = if (a11yHealth == AccessibilityServiceHealth.State.CONNECTED) "恢复输入" else "去连接"
+                warningAction?.visibility = View.VISIBLE
+            }
+            a11yUnavailable -> {
+                warning?.visibility = View.VISIBLE
+                warningText?.text = "无障碍未连接"
+                warningAction?.text = "去开启"
+                warningAction?.visibility = View.VISIBLE
+            }
+            captureInterrupted -> {
+                warning?.visibility = View.VISIBLE
+                warningText?.text = "屏幕共享被中断"
+                warningAction?.text = "去开启"
+                warningAction?.visibility = View.VISIBLE
+            }
+            else -> {
+                warning?.visibility = View.GONE
+                warningAction?.visibility = View.GONE
+            }
+        }
         refreshLogTitle()
         if (expanded) resizePanel()
         val badge = chatBadge
