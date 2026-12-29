@@ -25,8 +25,13 @@ class PathingParty(
     private val lastSkill = HashMap<String, Long>()
     // 切人失败的角色可能已经死亡；本条路线内不再尝试，重新识别队伍也不清除。
     private val failedSwitchAvatars = HashSet<String>()
+    private var beforeInput: (() -> Unit)? = null
 
     fun invalidate() { team = emptyList() }
+
+    fun setBeforeInput(guard: (() -> Unit)?) {
+        beforeInput = guard
+    }
 
     fun prepare(actions: Set<PathAction>) {
         if (team.isNotEmpty()) return
@@ -65,6 +70,7 @@ class PathingParty(
         if (!switchTo(guardian.name)) return false
         if (guardian.name == "钟离") {
             // PC 同样向身后放柱子，避免挡住路线。
+            beforeInput?.invoke()
             requireInput(input.holdBackward().succeeded, "转向")
             runtime.delay(200)
             input.releasePad()
@@ -83,6 +89,7 @@ class PathingParty(
         if (!switchTo(avatar.name)) return
         log("${elementName(element)}元素采集：${avatar.name}")
         if (avatar.normalAttack) {
+            beforeInput?.invoke()
             requireInput(input.tapButton(GameButton.Attack, 100).succeeded, "元素普攻")
         } else {
             useSkill(avatar, false)
@@ -113,9 +120,13 @@ class PathingParty(
         lastSkill[avatar.name]?.let { last -> runtime.delay(((last + cd.toLong()) - nowMs()).coerceAtLeast(0)) }
         // 长按分片等待，停止时 finally 保证抬起战技触点。
         if (longPress) {
+            beforeInput?.invoke()
             requireInput(input.holdButton(GameButton.Skill).succeeded, "长按战技")
             try { runtime.delay(1200) } finally { input.releaseButton(GameButton.Skill) }
-        } else requireInput(input.tapButton(GameButton.Skill).succeeded, "战技")
+        } else {
+            beforeInput?.invoke()
+            requireInput(input.tapButton(GameButton.Skill).succeeded, "战技")
+        }
         lastSkill[avatar.name] = nowMs()
         runtime.delay(800)
     }
@@ -139,6 +150,7 @@ class PathingParty(
         val target = before.visible.first { it.avatar.name == name }
         val rect = target.bounds
         repeat(3) {
+            beforeInput?.invoke()
             requireInput(input.tapNative(rect.left + rect.width / 2, rect.top + rect.height / 2).succeeded, "切人")
             // 等待切人动画及队伍栏重排稳定后，再识别原来隐藏的第四人。
             runtime.delay(700)

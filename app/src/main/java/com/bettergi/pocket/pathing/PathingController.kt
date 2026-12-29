@@ -14,11 +14,13 @@ import com.bettergi.pocket.pathing.executor.PathingRuntime
 import com.bettergi.pocket.pathing.executor.RouteBatchRunner
 import com.bettergi.pocket.pathing.input.AccessibilityTouchClient
 import com.bettergi.pocket.pathing.input.GameInput
+import com.bettergi.pocket.pathing.input.RotatingTouchClient
 import com.bettergi.pocket.pathing.input.TouchClient
 import com.bettergi.pocket.pathing.input.TouchReleaseException
 import com.bettergi.pocket.pathing.minimap.MiniMapLocator
 import com.bettergi.pocket.pathing.settings.PathingRouteSource
 import com.bettergi.pocket.pathing.navigation.Navigation
+import com.bettergi.pocket.pathing.model.RouteAbortException
 import com.bettergi.pocket.pathing.settings.PathingSettings
 import com.bettergi.pocket.pathing.tp.BigMapUi
 import com.bettergi.pocket.pathing.tp.MapTeleport
@@ -236,21 +238,45 @@ class PathingController(
             var outcome: String? = null
             var session: InputSession? = null
             var runTouch: TouchClient? = touch
+            val rotated = RotatingTouchClient(reopen = reopen@{
+                if (runtime.cancelled) return@reopen null
+                val nextSession = inputChannel.open(InputTask.PATHING) ?: return@reopen null
+                if (!nextSession.isActive()) {
+                    nextSession.cancel()
+                    return@reopen null
+                }
+                val nextTouch = try {
+                    touch ?: touchFactory(nextSession)
+                } catch (_: Exception) {
+                    nextSession.cancel()
+                    return@reopen null
+                }
+                if (!nextTouch.releaseAllAndWait()) {
+                    nextSession.cancel()
+                    return@reopen null
+                }
+                session = nextSession
+                runTouch = nextTouch
+                activeSession = nextSession
+                nextTouch
+            })
             try {
-                session = inputChannel.open(InputTask.PATHING)
-                if (session == null) {
+                val opened = inputChannel.open(InputTask.PATHING)
+                session = opened
+                if (opened == null) {
                     outcome = "无法取得输入许可"
                     log(outcome)
                     return@Thread
                 }
-                activeSession = session
-                if (runtime.cancelled || !session.isActive()) {
+                activeSession = opened
+                if (runtime.cancelled || !opened.isActive()) {
                     outcome = runtime.stopReason ?: "路线已取消"
                     return@Thread
                 }
-                val activeTouch = runTouch ?: touchFactory(session)
+                val activeTouch = touch ?: touchFactory(opened)
                 runTouch = activeTouch
                 if (!activeTouch.releaseAllAndWait()) throw TouchReleaseException()
+                rotated.replace(activeTouch)
                 runtime.delay(0)
                 log("任务开始前已释放触点")
                 onStatus("正在读取路线…")
@@ -261,7 +287,7 @@ class PathingController(
                     log(outcome)
                     return@Thread
                 }
-                val input = GameInput(layout, size.first, size.second, activeTouch)
+                val input = GameInput(layout, size.first, size.second, rotated)
                 val locator = MiniMapLocator(layout.miniMap!!)
                 val points = try {
                     TpCatalog.load(com.bettergi.pocket.pathing.map.MapManager.assets!!)
@@ -311,6 +337,9 @@ class PathingController(
                     } finally { classifier?.close() }
                 }
                 outcome = summary.message
+            } catch (e: RouteAbortException) {
+                outcome = e.message
+                log(outcome ?: "路线已终止")
             } catch (e: TouchReleaseException) {
                 outcome = e.message
                 log(e.message ?: "触点释放未确认")

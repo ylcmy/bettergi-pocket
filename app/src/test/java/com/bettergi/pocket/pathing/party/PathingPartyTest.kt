@@ -184,6 +184,21 @@ class PathingPartyTest {
         assertTrue(game.events.contains("up:skill"))
     }
 
+    @Test fun `route guard runs before each character input`() {
+        val game = FakeGame()
+        val party = game.party(PathingSettings())
+        party.setBeforeInput { game.events += "guard" }
+        party.prepare(setOf(PathAction.HydroCollect))
+        game.events.clear()
+
+        party.collect(PathAction.HydroCollect)
+
+        assertEquals(
+            listOf("guard", "switch", "guard", "attack:芭芭拉", "guard", "switch"),
+            game.events,
+        )
+    }
+
     private class FakeGame : TouchClient {
         val team = listOf(
             PartyAvatar("迪希雅", "Dehya", "Pyro", false, true, 20.0, 0.0),
