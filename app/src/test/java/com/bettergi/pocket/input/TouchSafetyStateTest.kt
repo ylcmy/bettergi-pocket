@@ -1,5 +1,7 @@
 package com.bettergi.pocket.input
 
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -65,5 +67,40 @@ class TouchSafetyStateTest {
         assertTrue(seen.manualRecoveryRequired)
         assertTrue(seen.releaseConfirmed)
         assertEquals("等待抬手超时", seen.reason)
+    }
+
+    @Test
+    fun `concurrent fallback lock and release update never lose manual lock`() {
+        val file = temp.newFile("input_touch_safety.state")
+        file.delete()
+        val mainFallback = TouchSafetyState().apply { attachFile(file) }
+        val accessibility = TouchSafetyState().apply { attachFile(file) }
+        val observer = TouchSafetyState().apply { attachFile(file) }
+        var epoch = 0L
+        repeat(300) { iteration ->
+            mainFallback.recordRelease(epoch, false)
+            val start = CyclicBarrier(3)
+            val lockWriter = Thread({
+                start.await(2, TimeUnit.SECONDS)
+                mainFallback.forceRecovery("并发回退锁-$iteration")
+            }, "FallbackLockWriter")
+            val releaseWriter = Thread({
+                start.await(2, TimeUnit.SECONDS)
+                accessibility.recordRelease(epoch, true)
+            }, "AccessibilityReleaseWriter")
+            lockWriter.start()
+            releaseWriter.start()
+            start.await(2, TimeUnit.SECONDS)
+            lockWriter.join(2000)
+            releaseWriter.join(2000)
+
+            assertTrue(
+                "iteration $iteration overwrote fallback lock",
+                observer.snapshot().manualRecoveryRequired,
+            )
+            val next = observer.recover(epoch)
+            assertNotNull("iteration $iteration failed to recover epoch", next)
+            epoch = next!!
+        }
     }
 }

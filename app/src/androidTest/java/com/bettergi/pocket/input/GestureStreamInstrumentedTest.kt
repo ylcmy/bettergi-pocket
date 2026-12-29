@@ -1,10 +1,17 @@
 package com.bettergi.pocket.input
 
+import android.net.Uri
 import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.bettergi.pocket.debug.GestureProbeActivity
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -159,6 +166,105 @@ class GestureStreamInstrumentedTest {
             fresh?.let {
                 InputAccessibilityService.releaseBatchAndWait(it.batch, 3000L)
                 InputAccessibilityService.revokePermit(it)
+            }
+        }
+    }
+
+    @Test
+    fun concurrentFallbackLockIsNotLostAgainstAccessibilityReleaseUpdate() {
+        connectAndConfirmIdle()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val helperUri = Uri.parse("content://${context.packageName}.input_lock_test")
+        context.contentResolver.call(helperUri, "ping", null, null)
+        ActivityScenario.launch(GestureProbeActivity::class.java).use {
+            SystemClock.sleep(300)
+            try {
+                assertTrue(accepted(InputAccessibilityService.padHold(permit, 200, 500)))
+                SystemClock.sleep(150)
+                val epoch = InputAccessibilityService.touchSafety.currentEpoch()
+                InputAccessibilityService.touchSafety.recordRelease(epoch, false)
+
+                val lockFile = File(
+                    context.filesDir,
+                    "input_touch_safety.state.lock",
+                )
+                var helperHoldsLock = false
+                val fallbackDone = CountDownLatch(1)
+                val fallbackError = AtomicReference<Throwable>()
+                val fallback = Thread({
+                    try {
+                        InputAccessibilityService.touchSafety.forceRecovery("并发回退锁")
+                    } catch (error: Throwable) {
+                        fallbackError.set(error)
+                    } finally {
+                        fallbackDone.countDown()
+                    }
+                }, "MainFallbackWriter")
+                val releaseTask = FutureTask {
+                    InputAccessibilityService.releaseBatchAndWait(permit.batch, 3000L)
+                }
+                val releaseThread = Thread(releaseTask, "AccessibilityReleaseCaller")
+                try {
+                    val acquired = context.contentResolver.call(
+                        helperUri,
+                        "lock",
+                        lockFile.absolutePath,
+                        null,
+                    )?.getBoolean("ok") == true
+                    helperHoldsLock = acquired
+                    assertTrue("helper process did not acquire shared state lock", acquired)
+
+                    var fallbackBlocked = true
+                    var releaseBlocked = true
+                    var fallbackOutcome = "pending"
+                    var releaseOutcome = "pending"
+                    try {
+                        fallback.start()
+                        releaseThread.start()
+                        if (fallbackDone.await(500, TimeUnit.MILLISECONDS)) {
+                            fallbackBlocked = false
+                            fallback.join(1000)
+                            fallbackOutcome = fallbackError.get()?.toString() ?: "completed"
+                        }
+                        try {
+                            releaseOutcome = releaseTask.get(500, TimeUnit.MILLISECONDS).toString()
+                            releaseBlocked = false
+                        } catch (_: TimeoutException) {
+                            releaseBlocked = true
+                        }
+                    } finally {
+                        context.contentResolver.call(helperUri, "unlock", null, null)
+                        helperHoldsLock = false
+                    }
+
+                    assertTrue(
+                        "fallback writer must wait on shared state ($fallbackOutcome)",
+                        fallbackBlocked,
+                    )
+                    assertTrue(
+                        "accessibility release update must wait on shared state ($releaseOutcome)",
+                        releaseBlocked,
+                    )
+                } finally {
+                    if (helperHoldsLock) {
+                        runCatching { context.contentResolver.call(helperUri, "unlock", null, null) }
+                    }
+                }
+
+                assertTrue(fallbackDone.await(2, TimeUnit.SECONDS))
+                fallback.join(2000)
+                assertNull(fallbackError.get())
+                releaseTask.get(3, TimeUnit.SECONDS)
+                val recovery = InputAccessibilityService.inputRecoveryState()
+                assertTrue("concurrent release update overwrote fallback lock", recovery.required)
+                assertEquals("并发回退锁", recovery.reason)
+                assertTrue(InputAccessibilityService.revokePermit(permit))
+                assertNull(InputAccessibilityService.openPermit(InputTask.REALTIME, 800L).permit)
+            } finally {
+                if (InputAccessibilityService.inputRecoveryState().required) {
+                    InputAccessibilityService.recoverInput()
+                }
+                InputAccessibilityService.revokePermit(permit)
             }
         }
     }

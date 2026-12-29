@@ -23,16 +23,19 @@ internal class TouchSafetyState {
         val epoch: Long,
     )
 
+    private data class Mutation(
+        val record: Record,
+        val applied: Boolean,
+        val changed: Boolean,
+    )
+
     private interface Store {
         fun load(): Record
-        fun save(record: Record)
+        fun update(transform: (Record) -> Mutation): Mutation
     }
 
     private var store: Store? = null
-    private var manualRecoveryRequired = false
-    private var reason: String? = null
-    private var releaseConfirmed = true
-    private var epoch = 0L
+    private var localRecord = DEFAULT_RECORD
 
     @Volatile
     var onChange: (() -> Unit)? = null
@@ -41,98 +44,103 @@ internal class TouchSafetyState {
     fun attachStorage(preferences: SharedPreferences) {
         if (store != null) return
         store = SharedPreferencesStore(preferences)
-        refreshLocked()
+        localRecord = store!!.load()
     }
 
     @Synchronized
     fun attachFile(file: File) {
         if (store != null) return
         store = FileSafetyStore(file)
-        refreshLocked()
+        localRecord = store!!.load()
     }
 
     @Synchronized
     fun snapshot(): Snapshot {
-        refreshLocked()
-        return Snapshot(manualRecoveryRequired, reason, releaseConfirmed, epoch)
+        val record = store?.load() ?: localRecord
+        localRecord = record
+        return Snapshot(record.manualRecoveryRequired, record.reason, record.releaseConfirmed, record.epoch)
     }
 
     @Synchronized
     fun currentEpoch(): Long {
-        refreshLocked()
-        return epoch
+        val record = store?.load() ?: localRecord
+        localRecord = record
+        return record.epoch
     }
 
     fun requireRecovery(epoch: Long, reason: String): Boolean {
-        var changed = false
-        synchronized(this) {
-            refreshLocked()
-            if (epoch != this.epoch) return false
-            val nextReason = if (manualRecoveryRequired) this.reason else reason
-            changed = !manualRecoveryRequired || nextReason != this.reason
-            manualRecoveryRequired = true
-            this.reason = nextReason
-            releaseConfirmed = false
-            persistLocked()
+        val result = updateRecord { current ->
+            if (epoch != current.epoch) {
+                Mutation(current, applied = false, changed = false)
+            } else {
+                val nextReason = if (current.manualRecoveryRequired) current.reason else reason
+                val next = current.copy(
+                    manualRecoveryRequired = true,
+                    reason = nextReason,
+                    releaseConfirmed = false,
+                )
+                Mutation(next, applied = true, changed = next != current)
+            }
         }
-        if (changed) onChange?.invoke()
-        return true
+        if (result.changed) onChange?.invoke()
+        return result.applied
     }
 
     fun forceRecovery(reason: String): Boolean {
-        var changed = false
-        synchronized(this) {
-            refreshLocked()
-            val nextReason = if (manualRecoveryRequired) this.reason else reason
-            changed = !manualRecoveryRequired || nextReason != this.reason
-            manualRecoveryRequired = true
-            this.reason = nextReason
-            releaseConfirmed = false
-            persistLocked()
+        val result = updateRecord { current ->
+            val nextReason = if (current.manualRecoveryRequired) current.reason else reason
+            val next = current.copy(
+                manualRecoveryRequired = true,
+                reason = nextReason,
+                releaseConfirmed = false,
+            )
+            Mutation(next, applied = true, changed = next != current)
         }
-        if (changed) onChange?.invoke()
+        if (result.changed) onChange?.invoke()
         return true
     }
 
-    @Synchronized
     fun recordRelease(epoch: Long, confirmed: Boolean) {
-        refreshLocked()
-        if (epoch != this.epoch) return
-        if (releaseConfirmed != confirmed) {
-            releaseConfirmed = confirmed
-            persistLocked()
+        updateRecord { current ->
+            if (epoch != current.epoch) {
+                Mutation(current, applied = false, changed = false)
+            } else {
+                val next = current.copy(releaseConfirmed = confirmed)
+                Mutation(next, applied = true, changed = next != current)
+            }
         }
     }
 
     fun recover(epoch: Long): Long? {
-        val nextEpoch: Long
-        synchronized(this) {
-            refreshLocked()
-            if (epoch != this.epoch) return null
-            manualRecoveryRequired = false
-            reason = null
-            releaseConfirmed = true
-            this.epoch += 1L
-            nextEpoch = this.epoch
-            persistLocked()
+        val result = updateRecord { current ->
+            if (epoch != current.epoch) {
+                Mutation(current, applied = false, changed = false)
+            } else {
+                val next = current.copy(
+                    manualRecoveryRequired = false,
+                    reason = null,
+                    releaseConfirmed = true,
+                    epoch = current.epoch + 1L,
+                )
+                Mutation(next, applied = true, changed = true)
+            }
         }
+        if (!result.applied) return null
         onChange?.invoke()
-        return nextEpoch
+        return result.record.epoch
     }
 
-    private fun refreshLocked() {
-        store?.let { applyRecord(it.load()) }
-    }
-
-    private fun applyRecord(record: Record) {
-        manualRecoveryRequired = record.manualRecoveryRequired
-        reason = record.reason
-        releaseConfirmed = record.releaseConfirmed
-        epoch = record.epoch
-    }
-
-    private fun persistLocked() {
-        store?.save(Record(manualRecoveryRequired, reason, releaseConfirmed, epoch))
+    private fun updateRecord(transform: (Record) -> Mutation): Mutation = synchronized(this) {
+        val activeStore = store
+        val result = if (activeStore == null) {
+            transform(localRecord).also { mutation ->
+                if (mutation.changed) localRecord = mutation.record
+            }
+        } else {
+            activeStore.update(transform)
+        }
+        localRecord = result.record
+        result
     }
 
     private class SharedPreferencesStore(
@@ -145,7 +153,13 @@ internal class TouchSafetyState {
             epoch = preferences.getLong(KEY_EPOCH, 0L),
         )
 
-        override fun save(record: Record) {
+        override fun update(transform: (Record) -> Mutation): Mutation = synchronized(PROCESS_LOCK) {
+            val result = transform(load())
+            if (result.changed) save(result.record)
+            result
+        }
+
+        private fun save(record: Record) {
             preferences.edit()
                 .putBoolean(KEY_REQUIRED, record.manualRecoveryRequired)
                 .also { editor ->
@@ -161,9 +175,17 @@ internal class TouchSafetyState {
         private val stateFile = file.absoluteFile
         private val lockFile = File(stateFile.parentFile, "${stateFile.name}.lock")
 
-        override fun load(): Record = withFileLock {
-            if (!stateFile.isFile) return@withFileLock DEFAULT_RECORD
-            try {
+        override fun load(): Record = withFileLock { readUnlocked() }
+
+        override fun update(transform: (Record) -> Mutation): Mutation = withFileLock {
+            val result = transform(readUnlocked())
+            if (result.changed) writeUnlocked(result.record)
+            result
+        }
+
+        private fun readUnlocked(): Record {
+            if (!stateFile.isFile) return DEFAULT_RECORD
+            return try {
                 DataInputStream(FileInputStream(stateFile).buffered()).use { input ->
                     if (input.readInt() != FORMAT_VERSION) return@use corruptRecord()
                     val required = input.readBoolean()
@@ -178,30 +200,28 @@ internal class TouchSafetyState {
             }
         }
 
-        override fun save(record: Record) {
-            withFileLock {
-                stateFile.parentFile?.mkdirs()
-                val temp = File(stateFile.parentFile, "${stateFile.name}.${System.nanoTime()}.tmp")
-                try {
-                    FileOutputStream(temp).use { output ->
+        private fun writeUnlocked(record: Record) {
+            stateFile.parentFile?.mkdirs()
+            val temp = File(stateFile.parentFile, "${stateFile.name}.${System.nanoTime()}.tmp")
+            try {
+                FileOutputStream(temp).use { output ->
+                    DataOutputStream(output).use { data ->
+                        writeRecord(data, record)
+                        data.flush()
+                        output.fd.sync()
+                    }
+                }
+                if (!temp.renameTo(stateFile)) {
+                    FileOutputStream(stateFile).use { output ->
                         DataOutputStream(output).use { data ->
                             writeRecord(data, record)
                             data.flush()
                             output.fd.sync()
                         }
                     }
-                    if (!temp.renameTo(stateFile)) {
-                        FileOutputStream(stateFile).use { output ->
-                            DataOutputStream(output).use { data ->
-                                writeRecord(data, record)
-                                data.flush()
-                                output.fd.sync()
-                            }
-                        }
-                    }
-                } finally {
-                    if (temp.exists()) temp.delete()
                 }
+            } finally {
+                if (temp.exists()) temp.delete()
             }
         }
 
