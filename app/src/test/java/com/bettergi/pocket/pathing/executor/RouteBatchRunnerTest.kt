@@ -117,6 +117,30 @@ class RouteBatchRunnerTest {
         }
     }
 
+    @Test(expected = com.bettergi.pocket.pathing.model.RouteAbortException::class)
+    fun `route yield abort stops batch instead of starting next route`() {
+        var readSecond = false
+        try {
+            RouteBatchRunner({}, logs::add, {}).run(
+                listOf(source("第一条", supported), PathingRouteSource("第二条") { readSecond = true; supported }),
+            ) { throw com.bettergi.pocket.pathing.model.RouteAbortException("页面未知") }
+        } finally {
+            assertTrue(!readSecond)
+        }
+    }
+
+    @Test(expected = com.bettergi.pocket.pathing.model.RouteAbortException::class)
+    fun `fatal route result stops batch instead of starting next route`() {
+        var readSecond = false
+        try {
+            RouteBatchRunner({}, logs::add, {}).run(
+                listOf(source("第一条", supported), PathingRouteSource("第二条") { readSecond = true; supported }),
+            ) { PathingResult(false, "无法重新定位", abortBatch = true) }
+        } finally {
+            assertTrue(!readSecond)
+        }
+    }
+
     @Test
     fun `files are read one at a time immediately before execution`() {
         val events = ArrayList<String>()

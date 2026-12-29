@@ -19,4 +19,8 @@ interface TouchClient {
     fun releaseAll(): Boolean
     /** 工作线程调用：等待实际抬手完成；同步客户端可沿用 releaseAll。 */
     fun releaseAllAndWait(timeoutMs: Long = 3000L): Boolean = releaseAll()
+    /** 让行前撤销当前动作许可、丢弃排队动作并确认触点已释放。 */
+    fun revokePermitAndRelease(timeoutMs: Long = 3000L): Boolean = releaseAllAndWait(timeoutMs)
+    /** 为让行后的对话或路线动作重新取得许可。单许可客户端返回 false。 */
+    fun reopenPermit(): Boolean = true
 }

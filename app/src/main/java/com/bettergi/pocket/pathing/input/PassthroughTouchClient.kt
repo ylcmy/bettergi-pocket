@@ -227,6 +227,17 @@ class PassthroughTouchClient internal constructor(
         }
     }
 
+    override fun revokePermitAndRelease(timeoutMs: Long): Boolean {
+        val ok = delegate.revokePermitAndRelease(timeoutMs)
+        val restored = onMain(true) {
+            restoreHolds()
+            true
+        }
+        return ok && restored
+    }
+
+    override fun reopenPermit(): Boolean = delegate.reopenPermit()
+
     private fun restoreHolds() {
         var armed = armedButtons.size
         armedButtons.clear()
