@@ -135,6 +135,33 @@ class PathExecutorRouteYieldTest {
     }
 
     @Test
+    fun `persistent close screen with no progress aborts after one attempt`() {
+        val harness = Harness(List(10) { FrameState(close = 7 to 8, mainUi = true) })
+
+        val result = harness.executor.execute(harness.route)
+
+        assertFalse(result.isSuccess)
+        assertTrue(result.abortBatch)
+        assertEquals(1, harness.events.count { it == "tap:7:8" })
+        assertFalse(harness.events.any { it.startsWith("pad") || it == "tap:90:90" })
+    }
+
+    @Test
+    fun `changing close targets remain bounded`() {
+        val harness = Harness(
+            listOf(7 to 8, 9 to 10, 11 to 12, 13 to 14).map { FrameState(close = it, mainUi = true) },
+        )
+
+        val result = harness.executor.execute(harness.route)
+
+        assertFalse(result.isSuccess)
+        assertTrue(result.abortBatch)
+        assertEquals(1, harness.events.count { it == "tap:7:8" })
+        assertEquals(1, harness.events.count { it == "tap:9:10" })
+        assertFalse(harness.events.contains("tap:11:12"))
+    }
+
+    @Test
     fun `unconfirmed release stops before dialogue input`() {
         val harness = Harness(
             listOf(

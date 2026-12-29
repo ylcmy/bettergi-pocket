@@ -70,7 +70,13 @@ class PathExecutor(
 
     init {
         party?.setBeforeInput {
-            activeWaypoint?.let { withWaypointWorld(it) {} }
+            val waypoint = activeWaypoint ?: return@setBeforeInput false
+            val guarded = checkWaypointWorld(waypoint)
+            try {
+                guarded.yielded
+            } finally {
+                guarded.frame.bgr.release()
+            }
         }
     }
 
@@ -139,7 +145,10 @@ class PathExecutor(
                                 }
                                 withWaypointWorld(waypoint) { teleportTo(waypoint, map) }
                             } else {
-                                if (party != null) withWaypointWorld(waypoint) { party.prepare(routeActions) }
+                                if (party != null) {
+                                    withWaypointWorld(waypoint) { party.prepare(routeActions) }
+                                    party.consumeYielded()
+                                }
                                 beforeMove(waypoint)
                                 if (waypoint.kind == WaypointKind.Orientation) {
                                     faceTo(waypoint)
@@ -275,30 +284,40 @@ class PathExecutor(
         var aligned = false
         var alignmentFrames = 0
         var walkPrepared = false
+        fun resetAfterYield() {
+            previousPosition = null
+            history.clear()
+            lastRecord = nowMs()
+            started = lastRecord
+            lastSprintAt = 0L
+            sprintHeld = false
+            offAngleFrames = 0
+            offAngleSince = 0L
+            alignmentFrames = 0
+            aligned = false
+            frame = 0
+            farCount = 0
+            extraMs = 0
+            stablePosition = Point2f.DEFAULT
+            position = Point2f.DEFAULT
+        }
         while (!runtime.cancelled) {
             val guarded = nextGuardedFrame()
             val screen = guarded.frame
             val miniMap = locator.extract(screen.bgr)
             try {
-                if (guarded.yielded) {
-                    previousPosition = null
-                    history.clear()
-                    lastRecord = nowMs()
-                    started = lastRecord
-                    lastSprintAt = 0L
-                    sprintHeld = false
-                    offAngleFrames = 0
-                    offAngleSince = 0L
-                    alignmentFrames = 0
-                    aligned = false
-                    farCount = 0
-                    extraMs = 0
-                    stablePosition = Point2f.DEFAULT
-                    position = Point2f.DEFAULT
-                }
+                if (guarded.yielded) resetAfterYield()
                 if (!walkPrepared) {
-                    if (waypoint.moveMode !in listOf(MoveMode.Fly, MoveMode.Climb, MoveMode.Swim)) party?.walk()
+                    var yielded = false
+                    if (waypoint.moveMode !in listOf(MoveMode.Fly, MoveMode.Climb, MoveMode.Swim)) {
+                        party?.walk()
+                        yielded = party?.consumeYielded() == true
+                    }
                     walkPrepared = true
+                    if (yielded) {
+                        resetAfterYield()
+                        continue
+                    }
                 }
                 // 与 BGI 相同：同一帧既定位又算视角，小地图只裁一次
                 val sample = positionAndTime(screen, miniMap, waypoint)
@@ -394,10 +413,17 @@ class PathExecutor(
                         }
                     }
                 }
-                if (distance > 10 && waypoint.moveMode == MoveMode.Walk && party?.renewGuardian() == true) {
-                    // 战技会暂停移动并改变朝向，下一帧重新定位、转向。
-                    input.holdForward()
-                    continue
+                if (distance > 10 && waypoint.moveMode == MoveMode.Walk) {
+                    val guardian = party?.renewGuardianOutcome()
+                    if (guardian?.yielded == true) {
+                        resetAfterYield()
+                        continue
+                    }
+                    if (guardian?.performed == true) {
+                        // 战技会暂停移动并改变朝向，下一帧重新定位、转向。
+                        input.holdForward()
+                        continue
+                    }
                 }
                 if (nowMs() - started > 2_000L && frame >= 5) {
                     if (abs(diff) > 5f) {
@@ -589,6 +615,7 @@ class PathExecutor(
         waypoint.action?.let {
             if (PathingParty.elementFor(it) != null && party != null) {
                 withWaypointWorld(waypoint) { party.collect(it) }
+                party.consumeYielded()
             }
         }
         if (waypoint.action == PathAction.UseGadget) {
