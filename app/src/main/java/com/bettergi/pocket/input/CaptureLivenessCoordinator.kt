@@ -54,7 +54,8 @@ internal class CaptureLivenessCoordinator(
     fun allowsRealtimeAction(
         envelope: RealtimeActionEnvelope,
         nowElapsedMs: Long,
-    ): Boolean = watchdog.allowsRealtimeAction(envelope, nowElapsedMs)
+    ): Boolean = watchdog.allowsRealtimeAction(envelope, nowElapsedMs) &&
+        envelope.grant?.allows(envelope) == true
 
     @Synchronized
     fun reset() {

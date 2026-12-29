@@ -10,6 +10,19 @@ data class ClickAction(
     val durationMs: Long = 50L,
 ) : AutomationAction
 
+class RealtimeGrant(
+    val epoch: Long,
+    val featureKey: String,
+    private val isLive: () -> Boolean,
+) {
+    internal val revoked = CompletableFuture<Unit>()
+
+    internal fun isCurrent(): Boolean = !revoked.isDone && isLive()
+
+    internal fun allows(action: RealtimeActionEnvelope): Boolean =
+        action.taskGateEpoch == epoch && action.featureKey == featureKey && isCurrent()
+}
+
 data class RealtimeActionEnvelope(
     val captureSessionId: Long,
     val captureSequence: Long,
@@ -17,6 +30,7 @@ data class RealtimeActionEnvelope(
     val featureKey: String,
     val capturedAtElapsedMs: Long,
     val batch: InputBatch,
+    val grant: RealtimeGrant? = null,
 )
 
 interface AutomationController {
