@@ -14,4 +14,15 @@ class CapturedBgrFrame(
      * 复用缓存画面时序号不变，地图追踪据此丢掉旧帧。
      */
     val sequence: Long,
-)
+    val sessionId: Long = 0L,
+    val arrivalElapsedMs: Long = 0L,
+) {
+    val metadata: CaptureFrameMetadata
+        get() = CaptureFrameMetadata(
+            sessionId = sessionId,
+            sequence = sequence,
+            arrivalElapsedMs = arrivalElapsedMs,
+            width = width,
+            height = height,
+        )
+}

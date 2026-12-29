@@ -12,6 +12,12 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal interface CaptureHoldGate {
+    fun isLive(): Boolean
+    fun onHoldChanged(active: Boolean)
+    fun onHoldRejected()
+}
+
 /**
  * 把持续触点（摇杆、长按）和瞬时触点（点按、滑动）合成同一次 [GestureDescription]。
  *
@@ -32,6 +38,7 @@ class GestureComposer internal constructor(
     private val dispatchGesture: (GestureDescription, AccessibilityService.GestureResultCallback?, Handler?) -> Boolean,
     internal val safety: TouchSafetyState,
     internal val permits: InputPermitAuthority,
+    private val captureHoldGate: CaptureHoldGate? = null,
 ) {
     internal constructor(
         handler: Handler,
@@ -44,7 +51,8 @@ class GestureComposer internal constructor(
         handler: Handler,
         safety: TouchSafetyState,
         permits: InputPermitAuthority,
-    ) : this(handler, service::dispatchGesture, safety, permits)
+        captureHoldGate: CaptureHoldGate? = null,
+    ) : this(handler, service::dispatchGesture, safety, permits, captureHoldGate)
 
     internal constructor(
         handler: Handler,
@@ -149,6 +157,7 @@ class GestureComposer internal constructor(
     fun buttonDown(id: String, x: Int, y: Int): Boolean = runSync {
         if (closed || releasing || releaseFailed || safety.snapshot().manualRecoveryRequired) return@runSync false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || x < 0 || y < 0) return@runSync false
+        if (!captureAllowsHold()) return@runSync rejectCaptureLiveness()
         val fx = x.toFloat()
         val fy = y.toFloat()
         // 已提交抬起的旧笔画仍保留到回调；同号新触点必须等它完成后重新按下。
@@ -171,6 +180,7 @@ class GestureComposer internal constructor(
         finger.lift = false
         val ok = emit()
         if (!ok && created && finger.stroke == null && fingers[id] === finger) fingers.remove(id)
+        refreshCaptureHoldState()
         ok
     }
 
@@ -183,7 +193,9 @@ class GestureComposer internal constructor(
         val finger = fingers[id] ?: return@runSync true
         finger.segmentMs = LIFT_MS
         finger.lift = true
-        emit()
+        val ok = emit()
+        refreshCaptureHoldState()
+        ok
     }
 
     fun buttonUp(permit: InputPermit, id: String): DispatchReceipt =
@@ -192,11 +204,14 @@ class GestureComposer internal constructor(
     fun tap(x: Int, y: Int, durationMs: Long): Boolean = runSync {
         if (closed || releasing || releaseFailed || safety.snapshot().manualRecoveryRequired) return@runSync false
         if (x < 0 || y < 0) return@runSync false
+        if (hasCaptureHeldIntent() && !captureAllowsHold()) return@runSync rejectCaptureLiveness()
         val duration = durationMs.coerceAtLeast(1L)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return@runSync dispatchSimple(pointPath(x.toFloat(), y.toFloat()), duration)
         }
-        emit(listOf(Instant(pointPath(x.toFloat(), y.toFloat()), duration)))
+        emit(listOf(Instant(pointPath(x.toFloat(), y.toFloat()), duration))).also {
+            refreshCaptureHoldState()
+        }
     }
 
     fun tap(permit: InputPermit, x: Int, y: Int, durationMs: Long): DispatchReceipt =
@@ -205,12 +220,15 @@ class GestureComposer internal constructor(
     fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean = runSync {
         if (closed || releasing || releaseFailed || safety.snapshot().manualRecoveryRequired) return@runSync false
         if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) return@runSync false
+        if (hasCaptureHeldIntent() && !captureAllowsHold()) return@runSync rejectCaptureLiveness()
         val duration = durationMs.coerceAtLeast(1L)
         val path = movePath(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat())
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return@runSync dispatchSimple(path, duration)
         }
-        emit(listOf(Instant(path, duration)))
+        emit(listOf(Instant(path, duration))).also {
+            refreshCaptureHoldState()
+        }
     }
 
     fun swipe(
@@ -232,6 +250,7 @@ class GestureComposer internal constructor(
         if (closed || releasing || releaseFailed || safety.snapshot().manualRecoveryRequired ||
             Build.VERSION.SDK_INT < Build.VERSION_CODES.O
         ) return@runSync false
+        if (hasCaptureHeldIntent() && !captureAllowsHold()) return@runSync rejectCaptureLiveness()
         val radius = maxOf(startSpan, endSpan) / 2f
         if (startSpan <= 0 || endSpan <= 0 || centerX < radius || centerY < 0) return@runSync false
         val start = startSpan / 2f
@@ -240,7 +259,9 @@ class GestureComposer internal constructor(
         emit(listOf(
             Instant(movePath(centerX - start, centerY.toFloat(), centerX - end, centerY.toFloat()), duration),
             Instant(movePath(centerX + start, centerY.toFloat(), centerX + end, centerY.toFloat()), duration),
-        ))
+        )).also {
+            refreshCaptureHoldState()
+        }
     }
 
     fun pinch(
@@ -255,12 +276,15 @@ class GestureComposer internal constructor(
     fun dragStep(x: Int, y: Int, durationMs: Long): Boolean = runSync {
         if (closed || releasing || releaseFailed || safety.snapshot().manualRecoveryRequired) return@runSync false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || x < 0 || y < 0) return@runSync false
+        if (!captureAllowsHold()) return@runSync rejectCaptureLiveness()
         val finger = fingers[DRAG_ID] ?: return@runSync false
         finger.x = x.toFloat()
         finger.y = y.toFloat()
         finger.segmentMs = durationMs.coerceAtLeast(1L)
         finger.lift = false
-        emit()
+        val ok = emit()
+        refreshCaptureHoldState()
+        ok
     }
 
     fun dragStep(permit: InputPermit, x: Int, y: Int, durationMs: Long): DispatchReceipt =
@@ -333,6 +357,7 @@ class GestureComposer internal constructor(
         val waiters = releaseWaiters.toList()
         releaseWaiters.clear()
         waiters.forEach { it.complete(false) }
+        refreshCaptureHoldState()
         true
     }
 
@@ -421,7 +446,9 @@ class GestureComposer internal constructor(
             it.x = it.endX
             it.y = it.endY
         }
-        return emitRelease()
+        val released = emitRelease()
+        refreshCaptureHoldState()
+        return released
     }
 
     private fun emitRelease(): Boolean {
@@ -444,6 +471,7 @@ class GestureComposer internal constructor(
         val waiters = releaseWaiters.toList()
         releaseWaiters.clear()
         waiters.forEach { it.complete(success) }
+        refreshCaptureHoldState()
     }
 
     fun hasHold(): Boolean = runSync { fingers.isNotEmpty() }
@@ -472,6 +500,7 @@ class GestureComposer internal constructor(
         val waiters = releaseWaiters.toList()
         releaseWaiters.clear()
         waiters.forEach { it.complete(false) }
+        refreshCaptureHoldState()
     }
 
     private fun submitAuthorized(
@@ -563,6 +592,38 @@ class GestureComposer internal constructor(
         permits.revokeActive()
     }
 
+    private fun hasCaptureHeldIntent(): Boolean =
+        fingers.values.any { !it.lift } || pendingDowns.isNotEmpty()
+
+    private fun captureAllowsHold(): Boolean = captureHoldGate?.isLive() ?: true
+
+    private fun refreshCaptureHoldState() {
+        captureHoldGate?.onHoldChanged(
+            !closed && !releasing && hasCaptureHeldIntent(),
+        )
+    }
+
+    private fun rejectCaptureLiveness(): Boolean {
+        permits.revokeActive()
+        captureHoldGate?.onHoldRejected()
+        pendingInstants.clear()
+        pendingHoldChange = false
+        pendingDowns.clear()
+        handler.removeCallbacks(renew)
+        cancelQueuedAuthorized()
+        if (!closed && !releasing && hasCaptureHeldIntent()) {
+            val authorized = activeAuthorized
+            activeAuthorized = null
+            try {
+                beginRelease()
+            } finally {
+                activeAuthorized = authorized
+            }
+        }
+        refreshCaptureHoldState()
+        return false
+    }
+
     private class Instant(val path: Path, val durationMs: Long)
 
     private fun dispatchRaw(
@@ -599,6 +660,9 @@ class GestureComposer internal constructor(
 
     private fun emit(instants: List<Instant> = emptyList()): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        if (!releasing && hasCaptureHeldIntent() && !captureAllowsHold()) {
+            return rejectCaptureLiveness()
+        }
         if (dispatching) {
             if (instants.isNotEmpty()) pendingInstants.addLast(instants)
             pendingHoldChange = true
@@ -735,6 +799,7 @@ class GestureComposer internal constructor(
         } else {
             fingers.values.removeAll { it.stroke == null }
         }
+        refreshCaptureHoldState()
         return false
     }
 
@@ -752,6 +817,7 @@ class GestureComposer internal constructor(
             }
         }
         fingers.values.removeAll { it.stroke == null }
+        refreshCaptureHoldState()
         return false
     }
 
@@ -795,6 +861,7 @@ class GestureComposer internal constructor(
                         if (closed) {
                             cancelQueuedAuthorized()
                             safety.recordRelease(safetyEpoch, true)
+                            refreshCaptureHoldState()
                             return@post
                         }
                         freshPointersInStream = 0
@@ -846,6 +913,7 @@ class GestureComposer internal constructor(
                                 if (!dispatching) drainAuthorized()
                             }
                         }
+                        refreshCaptureHoldState()
                     }
                 }
 
@@ -862,6 +930,7 @@ class GestureComposer internal constructor(
                         releaseUncertain = true
                         lockInput("预算重建被取消")
                         finishRelease(false)
+                        refreshCaptureHoldState()
                     }
                 }
             }, handler)
@@ -887,6 +956,7 @@ class GestureComposer internal constructor(
             fingers.values.removeAll { it.stroke == null }
             lockInput("预算重建被拒绝")
             if (releasing) finishRelease(false)
+            refreshCaptureHoldState()
         }
         return accepted
     }
@@ -900,6 +970,7 @@ class GestureComposer internal constructor(
         dispatching = false
         if (closed) {
             if (lifted.isNotEmpty()) safety.recordRelease(safetyEpoch, true)
+            refreshCaptureHoldState()
             return
         }
         var pendingDownApplied = false
@@ -918,6 +989,7 @@ class GestureComposer internal constructor(
             pendingInstants.clear()
             pendingHoldChange = false
             if (fingers.isEmpty()) finishRelease(true) else emitRelease()
+            refreshCaptureHoldState()
             return
         }
         if (releaseFailed || safety.snapshot().manualRecoveryRequired) {
@@ -926,6 +998,7 @@ class GestureComposer internal constructor(
             pendingDowns.clear()
             cancelQueuedAuthorized()
             if (lifted.isNotEmpty() && fingers.isEmpty()) safety.recordRelease(safetyEpoch, true)
+            refreshCaptureHoldState()
             return
         }
         val instant = pendingInstants.removeFirstOrNull()
@@ -934,6 +1007,7 @@ class GestureComposer internal constructor(
             emit(instant ?: emptyList())
         }
         if (!dispatching) drainAuthorized()
+        refreshCaptureHoldState()
     }
 
     private fun onExternalCancel(gen: Int) {
@@ -946,7 +1020,10 @@ class GestureComposer internal constructor(
         cancelQueuedAuthorized()
         val cleanupCancelled = releasing || fingers.values.any { it.lift }
         val hasUnclearedTouch = fingers.values.any { it.stroke != null }
-        if (!cleanupCancelled && !hasUnclearedTouch) return
+        if (!cleanupCancelled && !hasUnclearedTouch) {
+            refreshCaptureHoldState()
+            return
+        }
         handler.removeCallbacks(renew)
         fingers.values.forEach {
             if (it.stroke != null) {
@@ -958,6 +1035,7 @@ class GestureComposer internal constructor(
         releaseUncertain = true
         lockInput(if (cleanupCancelled) "抬手被取消" else "手势被系统取消")
         finishRelease(false)
+        refreshCaptureHoldState()
     }
 
     /** 定期检查待续接状态；静止时由 emit 跳过，不能派发空续段。 */

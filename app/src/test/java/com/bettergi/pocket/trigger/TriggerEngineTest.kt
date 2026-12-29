@@ -345,6 +345,43 @@ class TriggerEngineTest {
         }
     }
 
+    @Test
+    fun `input unavailable cancels current batch while engine stays ready for fresh frame`() {
+        val bridge = RecordingBridge()
+        var nextBatch = 40L
+        val channel = MainInputChannel(bridge = bridge, batchIds = { nextBatch++ })
+        val settings = FakeSettings(enabledSettings())
+        val actions = RecordingActions()
+        val scheduler = FakeScheduler()
+        val engine = TriggerEngine(
+            settingsSource = settings,
+            captureSource = FakeCapture(),
+            features = listOf(DemoFeature()),
+            actionController = actions,
+            inputChannel = channel,
+            scheduler = scheduler,
+        )
+        try {
+            engine.start()
+            scheduler.runNext()
+            assertEquals(1, actions.actions.size)
+
+            engine.onInputUnavailable()
+            waitUntil { bridge.events.contains("cleanup:40") }
+            assertEquals(
+                listOf("open:REALTIME:40", "revoke:REALTIME:40", "cleanup:40"),
+                bridge.events.toList(),
+            )
+
+            scheduler.runNext()
+            assertEquals(2, actions.actions.size)
+            assertTrue(bridge.events.contains("open:REALTIME:41"))
+        } finally {
+            engine.release()
+            channel.close()
+        }
+    }
+
     private fun enabledSettings() = TriggerSettings(
         screenShareEnabled = true,
         autoPickEnabled = false,

@@ -5,12 +5,18 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import com.bettergi.pocket.BuildConfig
 import com.bettergi.pocket.MainActivity
 import com.bettergi.pocket.R
@@ -21,6 +27,7 @@ import com.bettergi.pocket.feature.autoskip.AutoSkipFeature
 import com.bettergi.pocket.genshin.GenshinLaunchMonitor
 import com.bettergi.pocket.genshin.GenshinLauncher
 import com.bettergi.pocket.input.AccessibilityAutomationController
+import com.bettergi.pocket.input.AccessibilityCaptureLivenessSink
 import com.bettergi.pocket.input.InputAccessibilityService
 import com.bettergi.pocket.overlay.OverlayWindowController
 import com.bettergi.pocket.pathing.PathingController
@@ -45,6 +52,7 @@ import com.bettergi.pocket.trigger.TriggerEngine
 class TriggerForegroundService : Service() {
     private lateinit var settingsRepository: TriggerSettingsRepository
     private lateinit var captureController: ScreenCaptureController
+    private lateinit var captureLivenessSink: AccessibilityCaptureLivenessSink
     private lateinit var overlayController: OverlayWindowController
     private lateinit var genshinLauncher: GenshinLauncher
     private lateinit var genshinLaunchMonitor: GenshinLaunchMonitor
@@ -56,6 +64,40 @@ class TriggerForegroundService : Service() {
     private lateinit var pathingRouteStore: PathingRouteStore
     private lateinit var pathingWindow: PathingWindow
     private val debugRecoveryRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var a11yReceiverRegistered = false
+
+    private val a11yReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                InputAccessibilityService.ACTION_STATE_CHANGED -> {
+                    val connected = intent.getBooleanExtra(
+                        InputAccessibilityService.EXTRA_A11Y_CONNECTED,
+                        InputAccessibilityService.isConnected(),
+                    )
+                    if (connected) {
+                        if (intent.getBooleanExtra(
+                                InputAccessibilityService.EXTRA_A11Y_RECONNECTED,
+                                false,
+                            )
+                        ) {
+                            captureLivenessSink.reset()
+                            handleInputUnavailable("无障碍已重连")
+                            if (::captureController.isInitialized) captureController.renewSession()
+                        }
+                    } else {
+                        handleInputUnavailable("无障碍已断开")
+                    }
+                }
+                InputAccessibilityService.ACTION_INPUT_STOP_REQUESTED -> {
+                    handleInputUnavailable(
+                        intent.getStringExtra(InputAccessibilityService.EXTRA_REASON)
+                            ?: "输入已被停止",
+                    )
+                }
+            }
+        }
+    }
 
     @Volatile
     private var requestingCapturePermission = false
@@ -77,17 +119,26 @@ class TriggerForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         settingsRepository = TriggerSettingsRepository(applicationContext)
-        captureController = ScreenCaptureController(applicationContext) {
-            if (settingsRepository.get().screenShareEnabled) {
-                settingsRepository.setScreenShareEnabled(false)
-                Toast.makeText(
-                    applicationContext,
-                    "屏幕共享已停止，可能被其他录制应用占用",
-                    Toast.LENGTH_SHORT,
-                ).show()
-                if (::overlayController.isInitialized) overlayController.showCaptureInterrupted()
-            }
-        }
+        captureLivenessSink = AccessibilityCaptureLivenessSink(
+            deliver = InputAccessibilityService::sendCaptureLivenessEvent,
+            onBridgeLost = { mainHandler.post { handleInputUnavailable("输入桥接失联") } },
+        )
+        captureController = ScreenCaptureController(
+            context = applicationContext,
+            livenessSink = captureLivenessSink,
+            onStoppedExternally = {
+                handleInputUnavailable("屏幕共享已停止")
+                if (settingsRepository.get().screenShareEnabled) {
+                    settingsRepository.setScreenShareEnabled(false)
+                    Toast.makeText(
+                        applicationContext,
+                        "屏幕共享已停止，可能被其他录制应用占用",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    if (::overlayController.isInitialized) overlayController.showCaptureInterrupted()
+                }
+            },
+        )
         genshinLauncher = GenshinLauncher(applicationContext)
         overlayController = OverlayWindowController(
             applicationContext,
@@ -119,6 +170,19 @@ class TriggerForegroundService : Service() {
         if (BuildConfig.PATHING_ENABLED) initializePathing()
         settingsRepository.addListener(settingsListener)
         genshinLaunchMonitor.start()
+        ContextCompat.registerReceiver(
+            applicationContext,
+            a11yReceiver,
+            IntentFilter().apply {
+                addAction(InputAccessibilityService.ACTION_STATE_CHANGED)
+                addAction(InputAccessibilityService.ACTION_INPUT_STOP_REQUESTED)
+            },
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        a11yReceiverRegistered = true
+        if (InputAccessibilityService.isConnected()) {
+            captureLivenessSink.reset()
+        }
     }
 
     private fun initializePathing() {
@@ -281,6 +345,13 @@ class TriggerForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        if (a11yReceiverRegistered) {
+            try {
+                applicationContext.unregisterReceiver(a11yReceiver)
+            } catch (_: Exception) {
+            }
+            a11yReceiverRegistered = false
+        }
         settingsRepository.removeListener(settingsListener)
         shutdown()
         super.onDestroy()
@@ -312,6 +383,17 @@ class TriggerForegroundService : Service() {
         captureController.stop()
         if (!shutDown) {
             startInForeground(sharing = false)
+        }
+    }
+
+    private fun handleInputUnavailable(reason: String) {
+        if (shutDown) return
+        Log.w(TAG, "input unavailable: $reason")
+        if (::pathingController.isInitialized) {
+            pathingController.stop()
+        }
+        if (::engine.isInitialized) {
+            engine.onInputUnavailable()
         }
     }
 

@@ -14,6 +14,9 @@ import android.provider.Settings
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
+import com.bettergi.pocket.capture.CaptureFrameMetadata
+import com.bettergi.pocket.capture.CaptureLivenessEvent
+import com.bettergi.pocket.capture.CaptureSessionInfo
 import com.bettergi.pocket.genshin.GenshinPackages
 import java.io.File
 
@@ -22,14 +25,49 @@ data class InputRecoveryState(val required: Boolean, val reason: String?)
 class InputAccessibilityService : AccessibilityService() {
     private var composer: GestureComposer? = null
     private var connectionId: String? = null
+    private val captureHandler = Handler(Looper.getMainLooper())
+    private val captureScheduler = object : CaptureDeadlineScheduler {
+        override fun post(delayMs: Long, task: () -> Unit): CaptureScheduledTask {
+            val runnable = Runnable(task)
+            captureHandler.postDelayed(runnable, delayMs.coerceAtLeast(0L))
+            return CaptureScheduledTask { captureHandler.removeCallbacks(runnable) }
+        }
+    }
+    private val captureLiveness = CaptureLivenessCoordinator(
+        nowElapsedMs = { SystemClock.elapsedRealtime() },
+        scheduler = captureScheduler,
+        onStalled = {
+            permitAuthority.revokeActive()
+            composer?.releaseAll()
+            requestMainStop("屏幕采集超时")
+        },
+    )
+    private val captureHoldGate = object : CaptureHoldGate {
+        override fun isLive(): Boolean = captureLiveness.isLive()
+
+        override fun onHoldChanged(active: Boolean) {
+            captureLiveness.onHoldChanged(active)
+        }
+
+        override fun onHoldRejected() {
+            requestMainStop("屏幕采集无新帧")
+        }
+    }
 
     override fun onServiceConnected() {
+        captureLiveness.reset()
         connectionId = permitAuthority.connect()
-        composer = GestureComposer(this, Handler(Looper.getMainLooper()), touchSafety, permitAuthority)
+        composer = GestureComposer(
+            this,
+            Handler(Looper.getMainLooper()),
+            touchSafety,
+            permitAuthority,
+            captureHoldGate,
+        )
         touchSafety.onChange = { notifyStateChanged() }
         instance = this
         Log.i(TAG, "accessibility service connected")
-        notifyStateChanged()
+        notifyStateChanged(reconnected = true)
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -52,10 +90,12 @@ class InputAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {
         permitAuthority.revokeActive()
         composer?.releaseAll()
+        requestMainStop("无障碍输入被中断")
     }
 
     private fun clearInstance() {
         if (instance === this) {
+            captureLiveness.reset()
             connectionId?.let(permitAuthority::disconnect)
             composer?.onConnectionLost()
             touchSafety.onChange = null
@@ -67,8 +107,43 @@ class InputAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun notifyStateChanged() {
-        sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(packageName))
+    private fun notifyStateChanged(reconnected: Boolean = false) {
+        sendBroadcast(
+            Intent(ACTION_STATE_CHANGED)
+                .setPackage(packageName)
+                .putExtra(EXTRA_A11Y_CONNECTED, instance != null)
+                .putExtra(EXTRA_A11Y_RECONNECTED, reconnected),
+        )
+    }
+
+    private fun requestMainStop(reason: String) {
+        sendBroadcast(
+            Intent(ACTION_INPUT_STOP_REQUESTED)
+                .setPackage(packageName)
+                .putExtra(EXTRA_REASON, reason),
+        )
+    }
+
+    private fun onCaptureSessionStarted(info: CaptureSessionInfo) {
+        if (!captureLiveness.onSessionStarted(info)) return
+        permitAuthority.revokeActive()
+        captureHandler.post {
+            if (instance !== this) return@post
+            composer?.releaseAll()
+        }
+    }
+
+    private fun onCaptureFrame(metadata: CaptureFrameMetadata) {
+        captureLiveness.onFrame(metadata)
+    }
+
+    private fun onCaptureSessionStopped(sessionId: Long) {
+        if (!captureLiveness.onSessionStopped(sessionId)) return
+        permitAuthority.revokeActive()
+        captureHandler.post {
+            if (instance !== this) return@post
+            composer?.releaseAll()
+        }
     }
 
     companion object {
@@ -76,6 +151,10 @@ class InputAccessibilityService : AccessibilityService() {
         const val DEFAULT_PROMPT = "请开启无障碍权限，才能模拟点击"
         const val CRASHED_PROMPT = "无障碍服务已异常，请先关闭再重新打开"
         const val ACTION_STATE_CHANGED = "com.bettergi.pocket.action.ACCESSIBILITY_CHANGED"
+        const val ACTION_INPUT_STOP_REQUESTED = "com.bettergi.pocket.action.INPUT_STOP_REQUESTED"
+        const val EXTRA_A11Y_CONNECTED = "connected"
+        const val EXTRA_A11Y_RECONNECTED = "reconnected"
+        const val EXTRA_REASON = "reason"
         private const val AUTHORITY_SUFFIX = ".a11y"
         private const val METHOD_STATUS = "status"
         private const val METHOD_CLICK = "click"
@@ -98,6 +177,9 @@ class InputAccessibilityService : AccessibilityService() {
         private const val METHOD_PERMIT_REVOKE = "permit.revoke"
         private const val METHOD_PERMIT_UNKNOWN = "permit.unknown"
         private const val METHOD_RELEASE_UNCERTAIN = "release.uncertain"
+        private const val METHOD_CAPTURE_SESSION = "capture.session"
+        private const val METHOD_CAPTURE_FRAME = "capture.frame"
+        private const val METHOD_CAPTURE_STOPPED = "capture.stopped"
         private const val KEY_CONNECTED = "connected"
         private const val KEY_CONNECTION_ID = "connection_id"
         private const val KEY_BATCH_ID = "batch_id"
@@ -114,6 +196,14 @@ class InputAccessibilityService : AccessibilityService() {
         private const val KEY_ID = "id"
         private const val KEY_DURATION = "duration"
         private const val KEY_OK = "ok"
+        private const val KEY_CAPTURE_SESSION_ID = "capture_session_id"
+        private const val KEY_CAPTURE_SEQUENCE = "capture_sequence"
+        private const val KEY_CAPTURE_STARTED_MS = "capture_started_ms"
+        private const val KEY_CAPTURE_ARRIVAL_MS = "capture_arrival_ms"
+        private const val KEY_CAPTURE_STOPPED_MS = "capture_stopped_ms"
+        private const val KEY_CAPTURE_REASON = "capture_reason"
+        private const val KEY_WIDTH = "width"
+        private const val KEY_HEIGHT = "height"
         private const val BIND_GRACE_MS = 2000L
         private const val BIND_POLL_MS = 250L
 
@@ -351,6 +441,48 @@ class InputAccessibilityService : AccessibilityService() {
             return false
         }
 
+        fun sendCaptureLivenessEvent(event: CaptureLivenessEvent): Boolean {
+            val service = instance
+            if (service != null) {
+                when (event) {
+                    is CaptureLivenessEvent.SessionStarted ->
+                        service.onCaptureSessionStarted(event.session)
+                    is CaptureLivenessEvent.Frame ->
+                        service.onCaptureFrame(event.metadata)
+                    is CaptureLivenessEvent.SessionStopped ->
+                        service.onCaptureSessionStopped(event.sessionId)
+                }
+                return true
+            }
+            val method = when (event) {
+                is CaptureLivenessEvent.SessionStarted -> METHOD_CAPTURE_SESSION
+                is CaptureLivenessEvent.Frame -> METHOD_CAPTURE_FRAME
+                is CaptureLivenessEvent.SessionStopped -> METHOD_CAPTURE_STOPPED
+            }
+            val extras = when (event) {
+                is CaptureLivenessEvent.SessionStarted -> Bundle().apply {
+                    putLong(KEY_CAPTURE_SESSION_ID, event.session.sessionId)
+                    putInt(KEY_WIDTH, event.session.width)
+                    putInt(KEY_HEIGHT, event.session.height)
+                    putLong(KEY_CAPTURE_STARTED_MS, event.session.startedElapsedMs)
+                }
+                is CaptureLivenessEvent.Frame -> Bundle().apply {
+                    putLong(KEY_CAPTURE_SESSION_ID, event.metadata.sessionId)
+                    putLong(KEY_CAPTURE_SEQUENCE, event.metadata.sequence)
+                    putInt(KEY_WIDTH, event.metadata.width)
+                    putInt(KEY_HEIGHT, event.metadata.height)
+                    putLong(KEY_CAPTURE_ARRIVAL_MS, event.metadata.arrivalElapsedMs)
+                }
+                is CaptureLivenessEvent.SessionStopped -> Bundle().apply {
+                    putLong(KEY_CAPTURE_SESSION_ID, event.sessionId)
+                    putString(KEY_CAPTURE_REASON, event.reason.name)
+                    putLong(KEY_CAPTURE_STOPPED_MS, event.stoppedElapsedMs)
+                }
+            }
+            val result = remoteCall(method, extras)
+            return result?.getBoolean(KEY_OK, false) == true
+        }
+
         fun click(permit: InputPermit, x: Int, y: Int, durationMs: Long = 50L): DispatchReceipt {
             val extras = pointBundle(x, y).apply { putLong(KEY_DURATION, durationMs) }
             return dispatchCall(permit, METHOD_CLICK, extras) { composer, granted ->
@@ -455,6 +587,37 @@ class InputAccessibilityService : AccessibilityService() {
                     val service = instance
                     val ok = service?.composer?.recoverInput() == true
                     okBundle(ok)
+                }
+                METHOD_CAPTURE_SESSION -> {
+                    val service = instance
+                    val session = extras?.captureSessionOrNull()
+                    if (service == null || session == null) {
+                        okBundle(false)
+                    } else {
+                        service.onCaptureSessionStarted(session)
+                        okBundle(true)
+                    }
+                }
+                METHOD_CAPTURE_FRAME -> {
+                    val service = instance
+                    val metadata = extras?.captureFrameOrNull()
+                    if (service == null || metadata == null) {
+                        okBundle(false)
+                    } else {
+                        service.onCaptureFrame(metadata)
+                        okBundle(true)
+                    }
+                }
+                METHOD_CAPTURE_STOPPED -> {
+                    val service = instance
+                    val sessionId = extras?.takeIf { it.containsKey(KEY_CAPTURE_SESSION_ID) }
+                        ?.getLong(KEY_CAPTURE_SESSION_ID)
+                    if (service == null || sessionId == null) {
+                        okBundle(false)
+                    } else {
+                        service.onCaptureSessionStopped(sessionId)
+                        okBundle(true)
+                    }
                 }
                 else -> Bundle()
             }
@@ -694,7 +857,12 @@ class InputAccessibilityService : AccessibilityService() {
         private fun forceLocalRecovery(reason: String) {
             touchSafety.forceRecovery(reason)
             val context = appContext ?: return
-            context.sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(context.packageName))
+            context.sendBroadcast(
+                Intent(ACTION_STATE_CHANGED)
+                    .setPackage(context.packageName)
+                    .putExtra(EXTRA_A11Y_CONNECTED, instance != null)
+                    .putExtra(EXTRA_A11Y_RECONNECTED, false),
+            )
         }
 
         private fun receiptBundle(receipt: DispatchReceipt): Bundle = Bundle().apply {
@@ -719,6 +887,38 @@ class InputAccessibilityService : AccessibilityService() {
             if (!containsKey(KEY_BATCH_ID)) return null
             val task = parseTask(getString(KEY_TASK)) ?: return null
             return InputPermit(connection, getLong(KEY_BATCH_ID), task)
+        }
+
+        private fun Bundle?.captureSessionOrNull(): CaptureSessionInfo? {
+            if (this == null || !containsKey(KEY_CAPTURE_SESSION_ID)) return null
+            val width = getInt(KEY_WIDTH)
+            val height = getInt(KEY_HEIGHT)
+            if (width <= 0 || height <= 0) return null
+            return CaptureSessionInfo(
+                sessionId = getLong(KEY_CAPTURE_SESSION_ID),
+                width = width,
+                height = height,
+                startedElapsedMs = getLong(KEY_CAPTURE_STARTED_MS),
+            )
+        }
+
+        private fun Bundle?.captureFrameOrNull(): CaptureFrameMetadata? {
+            if (this == null ||
+                !containsKey(KEY_CAPTURE_SESSION_ID) ||
+                !containsKey(KEY_CAPTURE_SEQUENCE)
+            ) {
+                return null
+            }
+            val width = getInt(KEY_WIDTH)
+            val height = getInt(KEY_HEIGHT)
+            if (width <= 0 || height <= 0) return null
+            return CaptureFrameMetadata(
+                sessionId = getLong(KEY_CAPTURE_SESSION_ID),
+                sequence = getLong(KEY_CAPTURE_SEQUENCE),
+                arrivalElapsedMs = getLong(KEY_CAPTURE_ARRIVAL_MS),
+                width = width,
+                height = height,
+            )
         }
 
         private fun parseTask(value: String?): InputTask? {
