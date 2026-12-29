@@ -10,6 +10,8 @@ import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.bettergi.pocket.R
+import com.bettergi.pocket.input.AccessibilityServiceHealth
+import com.bettergi.pocket.input.InputRecoveryState
 import com.bettergi.pocket.overlay.OverlayWindowController
 import com.bettergi.pocket.pathing.PathingProgress
 import com.bettergi.pocket.settings.TriggerSettingsRepository
@@ -99,6 +101,93 @@ class OverlayStatusInstrumentedTest {
                     is Set<*> -> putStringSet(key, value.filterIsInstance<String>().toSet())
                 } }; commit()
             }
+        }
+    }
+
+    @Test
+    fun showsRecoveryReasonAndRechecksAfterExplicitRecovery() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val c = instrumentation.targetContext
+        instrumentation.uiAutomation.executeShellCommand("appops set ${c.packageName} SYSTEM_ALERT_WINDOW allow").use {
+            java.io.FileInputStream(it.fileDescriptor).use { stream -> stream.readBytes() }
+        }
+        val prefs = c.getSharedPreferences("overlay_window", Context.MODE_PRIVATE)
+        val backup = prefs.all.toMap()
+        var recoveryRequired = true
+        var health = AccessibilityServiceHealth.State.DISCONNECTED
+        var recoverCalls = 0
+        var recheckCalls = 0
+        var controller: OverlayWindowController? = null
+        fun field(name: String): Any? =
+            OverlayWindowController::class.java.getDeclaredField(name).apply { isAccessible = true }.get(controller)
+        fun root(): View = field("rootView") as View
+        try {
+            prefs.edit().putInt("status_mode", 0).putInt("x", 16).putInt("y", 16).commit()
+            instrumentation.runOnMainSync {
+                controller = OverlayWindowController(
+                    c,
+                    TriggerSettingsRepository(c),
+                    inputRecoveryState = {
+                        InputRecoveryState(recoveryRequired, "等待抬手超时")
+                    },
+                    accessibilityHealth = { health },
+                    recoverInput = {
+                        recoverCalls += 1
+                        if (health == AccessibilityServiceHealth.State.CONNECTED) {
+                            recoveryRequired = false
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                )
+                controller!!.onInputRecovered = { recheckCalls += 1 }
+                controller!!.show()
+                val bubble = root().findViewById<View>(R.id.overlay_bubble)
+                val down = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 10f, 10f, 0)
+                val up = MotionEvent.obtain(0, 40, MotionEvent.ACTION_UP, 10f, 10f, 0)
+                bubble.dispatchTouchEvent(down)
+                bubble.dispatchTouchEvent(up)
+                down.recycle()
+                up.recycle()
+            }
+            instrumentation.waitForIdleSync()
+            instrumentation.runOnMainSync {
+                val warning = root().findViewById<View>(R.id.overlay_warning)
+                val warningText = root().findViewById<TextView>(R.id.overlay_warning_text)
+                val action = root().findViewById<TextView>(R.id.overlay_warning_action)
+                assertEquals(View.VISIBLE, warning.visibility)
+                assertTrue(warningText.text.toString().contains("等待抬手超时"))
+                assertTrue(warningText.text.toString().contains("重新连接"))
+                assertEquals("去连接", action.text.toString())
+                assertEquals("需人工恢复", root().findViewById<TextView>(R.id.overlay_status_text).text.toString())
+                health = AccessibilityServiceHealth.State.CONNECTED
+                controller!!.setPathingStatus("")
+            }
+            instrumentation.waitForIdleSync()
+            instrumentation.runOnMainSync {
+                val action = root().findViewById<TextView>(R.id.overlay_warning_action)
+                assertEquals("恢复输入", action.text.toString())
+                action.performClick()
+                assertEquals(1, recoverCalls)
+                assertEquals("显式恢复后必须重新预检", 1, recheckCalls)
+                assertEquals(View.GONE, root().findViewById<View>(R.id.overlay_warning).visibility)
+                assertNotEquals("需人工恢复", root().findViewById<TextView>(R.id.overlay_status_text).text.toString())
+            }
+        } finally {
+            instrumentation.runOnMainSync { controller?.hide() }
+            prefs.edit().clear().apply {
+                backup.forEach { (key, value) ->
+                    when (value) {
+                        is String -> putString(key, value)
+                        is Boolean -> putBoolean(key, value)
+                        is Int -> putInt(key, value)
+                        is Long -> putLong(key, value)
+                        is Float -> putFloat(key, value)
+                        is Set<*> -> putStringSet(key, value.filterIsInstance<String>().toSet())
+                    }
+                }
+            }.commit()
         }
     }
 }

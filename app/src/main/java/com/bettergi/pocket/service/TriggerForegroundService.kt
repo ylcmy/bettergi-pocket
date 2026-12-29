@@ -160,6 +160,11 @@ class TriggerForegroundService : Service() {
             fix = { check -> when (check.action) {
                 PathingPreflight.Action.Accessibility -> InputAccessibilityService.ensureEnabled(this)
                 PathingPreflight.Action.ScreenShare -> settingsRepository.setScreenShareEnabled(true)
+                PathingPreflight.Action.InputRecovery -> {
+                    if (!InputAccessibilityService.recoverInput()) {
+                        InputAccessibilityService.ensureEnabled(this, "请重新连接无障碍服务并确认触控正常")
+                    }
+                }
                 null -> Unit
             } },
             isRouteRunning = { pathingController.isRouteRunning() },
@@ -175,6 +180,10 @@ class TriggerForegroundService : Service() {
         }
         overlayController.onPathingOpen = { pathingWindow.show() }
         overlayController.onPathingStop = { pathingController.stop() }
+        overlayController.onInputRecovered = {
+            val check = pathingController.preflight()
+            if (check.ready) refreshPathingPanel() else overlayController.setPathingStatus(check.reason!!)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

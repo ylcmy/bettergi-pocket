@@ -12,6 +12,12 @@ class GestureProbeActivity : Activity() {
     val errors = mutableListOf<String>()
     var tapDowns = 0
         private set
+    var pointerDowns = 0
+        private set
+    var pointerUps = 0
+        private set
+    var cancelEvents = 0
+        private set
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -27,6 +33,7 @@ class GestureProbeActivity : Activity() {
         val ids = (0 until event.pointerCount).map { event.getPointerId(it) }.toSet()
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                pointerDowns += 1
                 val id = event.getPointerId(event.actionIndex)
                 if (event.actionMasked == MotionEvent.ACTION_DOWN && activePointers.isNotEmpty()) errors += "旧触点未释放即 DOWN"
                 if (!activePointers.add(id) || ids != activePointers) errors += "DOWN 触点集合不一致"
@@ -34,10 +41,14 @@ class GestureProbeActivity : Activity() {
             }
             MotionEvent.ACTION_MOVE -> if (ids != activePointers) errors += "MOVE 触点集合不一致"
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                pointerUps += 1
                 if (ids != activePointers) errors += "UP 触点集合不一致"
                 activePointers.remove(event.getPointerId(event.actionIndex))
             }
-            MotionEvent.ACTION_CANCEL -> activePointers.clear()
+            MotionEvent.ACTION_CANCEL -> {
+                cancelEvents += 1
+                activePointers.clear()
+            }
         }
         return true
     }

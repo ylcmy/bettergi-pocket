@@ -194,6 +194,13 @@ class PathingController(
             RoutePrerequisites(PathingPreflight(reason, action))
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return refused("地图追踪需要 Android 8.0 以上")
         if (!InputAccessibilityService.isConnected()) return refused("无障碍未连接", PathingPreflight.Action.Accessibility)
+        val recovery = InputAccessibilityService.inputRecoveryState()
+        if (recovery.required) {
+            return refused(
+                "触点释放未确认：${recovery.reason ?: "需要人工恢复"}",
+                PathingPreflight.Action.InputRecovery,
+            )
+        }
         val size = captureSize() ?: return refused(LocationReadoutChecks.NEED_CAPTURE, PathingPreflight.Action.ScreenShare)
         if (genshinInForeground() == false) return refused(LocationReadoutChecks.GENSHIN_BACKGROUND)
         val layout = try { loadLayout() } catch (e: Exception) {

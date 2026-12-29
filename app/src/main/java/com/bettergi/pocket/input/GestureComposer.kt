@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 把持续触点（摇杆、长按）和瞬时触点（点按、滑动）合成同一次 [GestureDescription]。
  *
  * `dispatchGesture` 会取消本服务正在进行的手势，所以每次派发都要把仍按住的触点用
- * `continueStroke` 续进新手势。被系统取消（例如用户自己触屏）时丢掉旧笔画并重建。
+ * `continueStroke` 续进新手势。被系统取消、续接失败或派发拒绝时不能当作已松开或自动重建。
  * `continueStroke` 需要 Android 8.0。更低版本只派发不含持续触点的点按。
  *
  * 系统（`MotionEventInjector.prepareToContinueOldGesture`）对续接有三条硬要求：
@@ -30,9 +30,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 class GestureComposer internal constructor(
     private val handler: Handler,
     private val dispatchGesture: (GestureDescription, AccessibilityService.GestureResultCallback?, Handler?) -> Boolean,
+    internal val safety: TouchSafetyState,
 ) {
-    constructor(service: AccessibilityService, handler: Handler = Handler(Looper.getMainLooper())) :
-        this(handler, service::dispatchGesture)
+    internal constructor(
+        handler: Handler,
+        dispatchGesture: (GestureDescription, AccessibilityService.GestureResultCallback?, Handler?) -> Boolean,
+    ) : this(handler, dispatchGesture, TouchSafetyState())
+
+    internal constructor(
+        service: AccessibilityService,
+        handler: Handler,
+        safety: TouchSafetyState,
+    ) : this(handler, service::dispatchGesture, safety)
+
+    private var safetyEpoch = safety.currentEpoch()
 
     private class Finger(
         val id: String,
@@ -50,10 +61,12 @@ class GestureComposer internal constructor(
 
     private val fingers = LinkedHashMap<String, Finger>()
     private var generation = 0
-    private var externalRestarts = 0
     private var dispatching = false
+    @Volatile
+    private var closed = false
     private var pendingHoldChange = false
     private val pendingInstants = ArrayDeque<List<Instant>>()
+    private val pendingDowns = LinkedHashMap<String, Pair<Float, Float>>()
     private var releasing = false
     private var releaseFailed = false
     private var releaseUncertain = false
@@ -70,7 +83,9 @@ class GestureComposer internal constructor(
     }
 
     private val renew = Runnable {
-        if (fingers.any { !it.value.lift }) {
+        if (!closed && !releasing && !dispatching &&
+            !safety.snapshot().manualRecoveryRequired && fingers.any { !it.value.lift }
+        ) {
             emit()
         }
     }
@@ -80,36 +95,43 @@ class GestureComposer internal constructor(
     fun padRelease(): Boolean = buttonUp(PAD_ID)
 
     fun buttonDown(id: String, x: Int, y: Int): Boolean = runSync {
-        if (releasing || releaseFailed) return@runSync false
+        if (closed || releasing || releaseFailed || safety.snapshot().manualRecoveryRequired) return@runSync false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || x < 0 || y < 0) return@runSync false
         val fx = x.toFloat()
         val fy = y.toFloat()
         // 已提交抬起的旧笔画仍保留到回调；同号新触点必须等它完成后重新按下。
-        val existing = fingers[id]?.takeUnless { it.lift }
+        val current = fingers[id]
+        if (current?.lift == true) {
+            pendingDowns[id] = fx to fy
+            return@runSync true
+        }
+        val existing = current
         if (existing != null && !existing.lift && existing.stroke != null && existing.x == fx && existing.y == fy) {
             // 已经按在这里。再派发只会在系统队列末尾多排一段，累积延迟。
             return@runSync true
         }
+        val created = existing == null
         val finger = existing ?: Finger(id, fx, fy).also { fingers[id] = it }
         finger.x = fx
         finger.y = fy
         finger.segmentMs = HOLD_SLICE_MS
         finger.lift = false
-        externalRestarts = 0
-        emit()
+        val ok = emit()
+        if (!ok && created && finger.stroke == null && fingers[id] === finger) fingers.remove(id)
+        ok
     }
 
     fun buttonUp(id: String): Boolean = runSync {
-        if (releasing || releaseFailed) return@runSync false
+        if (closed || releasing || releaseFailed) return@runSync false
+        pendingDowns.remove(id)
         val finger = fingers[id] ?: return@runSync true
         finger.segmentMs = LIFT_MS
         finger.lift = true
-        externalRestarts = 0
         emit()
     }
 
     fun tap(x: Int, y: Int, durationMs: Long): Boolean = runSync {
-        if (releasing || releaseFailed) return@runSync false
+        if (closed || releasing || releaseFailed || safety.snapshot().manualRecoveryRequired) return@runSync false
         if (x < 0 || y < 0) return@runSync false
         val duration = durationMs.coerceAtLeast(1L)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
@@ -119,7 +141,7 @@ class GestureComposer internal constructor(
     }
 
     fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean = runSync {
-        if (releasing || releaseFailed) return@runSync false
+        if (closed || releasing || releaseFailed || safety.snapshot().manualRecoveryRequired) return@runSync false
         if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) return@runSync false
         val duration = durationMs.coerceAtLeast(1L)
         val path = movePath(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat())
@@ -133,7 +155,9 @@ class GestureComposer internal constructor(
 
     /** 两根手指在同一次派发中同步开合；不能拆成两次 swipe，否则会互相取消。 */
     fun pinch(centerX: Int, centerY: Int, startSpan: Int, endSpan: Int, durationMs: Long): Boolean = runSync {
-        if (releasing || releaseFailed || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return@runSync false
+        if (closed || releasing || releaseFailed || safety.snapshot().manualRecoveryRequired ||
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+        ) return@runSync false
         val radius = maxOf(startSpan, endSpan) / 2f
         if (startSpan <= 0 || endSpan <= 0 || centerX < radius || centerY < 0) return@runSync false
         val start = startSpan / 2f
@@ -146,7 +170,7 @@ class GestureComposer internal constructor(
     }
 
     fun dragStep(x: Int, y: Int, durationMs: Long): Boolean = runSync {
-        if (releasing || releaseFailed) return@runSync false
+        if (closed || releasing || releaseFailed || safety.snapshot().manualRecoveryRequired) return@runSync false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || x < 0 || y < 0) return@runSync false
         val finger = fingers[DRAG_ID] ?: return@runSync false
         finger.x = x.toFloat()
@@ -160,6 +184,42 @@ class GestureComposer internal constructor(
 
     fun releaseAll(): Boolean = runSync { beginRelease() }
 
+    fun onConnectionLost() {
+        if (Looper.myLooper() == handler.looper) {
+            disconnectOnMain()
+        } else if (!handler.post { disconnectOnMain() }) {
+            safety.requireRecovery(safetyEpoch, "无障碍连接断开，无法确认触点释放")
+        }
+    }
+
+    fun manualRecoveryRequired(): Boolean = safety.snapshot().manualRecoveryRequired
+
+    fun manualRecoveryReason(): String? = safety.snapshot().reason
+
+    fun releaseConfirmed(): Boolean = safety.snapshot().releaseConfirmed
+
+    fun recoverInput(): Boolean = runSync {
+        if (closed) return@runSync false
+        if (!safety.snapshot().manualRecoveryRequired) return@runSync true
+        val nextEpoch = safety.recover(safetyEpoch) ?: return@runSync false
+        safetyEpoch = nextEpoch
+        generation += 1
+        dispatching = false
+        releasing = false
+        releaseFailed = false
+        releaseUncertain = false
+        fingers.clear()
+        pendingInstants.clear()
+        pendingHoldChange = false
+        pendingDowns.clear()
+        freshPointersInStream = 0
+        handler.removeCallbacks(renew)
+        val waiters = releaseWaiters.toList()
+        releaseWaiters.clear()
+        waiters.forEach { it.complete(false) }
+        true
+    }
+
     /** 只在工作线程等待；主线程继续处理抬手回调。中断不跳过清理，返回后恢复中断位。 */
     fun releaseAllAndWait(timeoutMs: Long = SYNC_TIMEOUT_MS): Boolean {
         if (Looper.myLooper() == handler.looper) {
@@ -167,16 +227,21 @@ class GestureComposer internal constructor(
             return false
         }
         val waiter = ReleaseWaiter()
-        if (!handler.post { beginRelease(waiter) }) return false
+        if (!handler.post { beginRelease(waiter) }) {
+            safety.requireRecovery(safetyEpoch, "无法确认触点释放")
+            return false
+        }
         val deadline = SystemClock.elapsedRealtime() + timeoutMs.coerceIn(1L, SYNC_TIMEOUT_MS)
         var interrupted = false
         try {
             while (waiter.done.count != 0L) {
                 val remaining = deadline - SystemClock.elapsedRealtime()
                 if (remaining <= 0L) {
-                    handler.post {
+                    safety.requireRecovery(safetyEpoch, "等待抬手超时")
+                    val timedOut = Runnable {
                         if (releaseWaiters.contains(waiter)) finishRelease(false)
                     }
+                    if (!handler.post(timedOut)) waiter.complete(false)
                     return false
                 }
                 try {
@@ -192,10 +257,15 @@ class GestureComposer internal constructor(
     }
 
     private fun beginRelease(waiter: ReleaseWaiter? = null): Boolean {
+        if (closed) {
+            waiter?.complete(false)
+            return false
+        }
         waiter?.let(releaseWaiters::add)
         // 停止后不再执行排队的点按或转向；正在执行的笔画完成后立即松开持续触点。
         pendingInstants.clear()
         pendingHoldChange = false
+        pendingDowns.clear()
         handler.removeCallbacks(renew)
         if (releaseUncertain) {
             finishRelease(false)
@@ -203,7 +273,8 @@ class GestureComposer internal constructor(
         }
         if (!dispatching && fingers.isEmpty()) {
             // 已取消/超时且失去笔画记录时，不能把空列表误报成系统释放成功。
-            val ok = !releaseFailed
+            val snapshot = safety.snapshot()
+            val ok = if (snapshot.manualRecoveryRequired) snapshot.releaseConfirmed else !releaseFailed
             finishRelease(ok)
             return ok
         }
@@ -224,6 +295,7 @@ class GestureComposer internal constructor(
         } catch (e: RuntimeException) {
             Log.w("BetterGI.Gesture", "无法续接抬手笔画", e)
             releaseUncertain = true
+            safety.requireRecovery(safetyEpoch, "触点续接失败")
             finishRelease(false)
             false
         }
@@ -232,6 +304,7 @@ class GestureComposer internal constructor(
     private fun finishRelease(success: Boolean) {
         releasing = false
         releaseFailed = !success
+        safety.recordRelease(safetyEpoch, success)
         if (!success) Log.w("BetterGI.Gesture", "触点释放未确认，暂停后续手势")
         val waiters = releaseWaiters.toList()
         releaseWaiters.clear()
@@ -239,6 +312,23 @@ class GestureComposer internal constructor(
     }
 
     fun hasHold(): Boolean = fingers.isNotEmpty()
+
+    private fun disconnectOnMain() {
+        if (closed) return
+        closed = true
+        handler.removeCallbacks(renew)
+        pendingInstants.clear()
+        pendingHoldChange = false
+        pendingDowns.clear()
+        releasing = false
+        val hadUnclearedTouches = dispatching || fingers.values.any { it.stroke != null }
+        if (hadUnclearedTouches && !safety.snapshot().manualRecoveryRequired) {
+            safety.requireRecovery(safetyEpoch, "无障碍连接断开，无法确认触点释放")
+        }
+        val waiters = releaseWaiters.toList()
+        releaseWaiters.clear()
+        waiters.forEach { it.complete(false) }
+    }
 
     private class Instant(val path: Path, val durationMs: Long)
 
@@ -269,24 +359,45 @@ class GestureComposer internal constructor(
         val instantEnd = instants.maxOfOrNull { freshStart + it.durationMs } ?: 0L
 
         val prepared = ArrayList<Pair<Finger, GestureDescription.StrokeDescription>>(fingers.size)
-        // AOSP 用当前步骤中的下标生成 POINTER_DOWN：续接的旧触点必须排在新触点之前。
-        // 同号触点在旧抬手回调前重新按下时，LinkedHashMap 的位置不会改变，不能直接沿用插入顺序。
-        for (finger in fingers.values.sortedBy { if (it.stroke == null) 1 else 0 }) {
-            val path = movePath(finger.endX, finger.endY, finger.x, finger.y)
-            val start = if (finger.stroke == null) freshStart else 0L
-            val duration = if (finger.lift) {
-                finger.segmentMs.coerceAtLeast(1L)
-            } else {
-                // 按住的触点陪瞬时笔画一起结束，下一次派发才能紧接着排上
-                maxOf(finger.segmentMs, instantEnd - start, 1L)
+        try {
+            // AOSP 用当前步骤中的下标生成 POINTER_DOWN：续接的旧触点必须排在新触点之前。
+            // 同号触点在旧抬手回调前重新按下时，LinkedHashMap 的位置不会改变，不能直接沿用插入顺序。
+            for (finger in fingers.values.sortedBy { if (it.stroke == null) 1 else 0 }) {
+                val path = movePath(finger.endX, finger.endY, finger.x, finger.y)
+                val start = if (finger.stroke == null) freshStart else 0L
+                val duration = if (finger.lift) {
+                    finger.segmentMs.coerceAtLeast(1L)
+                } else {
+                    // 按住的触点陪瞬时笔画一起结束，下一次派发才能紧接着排上
+                    maxOf(finger.segmentMs, instantEnd - start, 1L)
+                }
+                prepared += finger to continueOrNew(finger.stroke, path, start, duration, willContinue = !finger.lift)
             }
-            prepared += finger to continueOrNew(finger.stroke, path, start, duration, willContinue = !finger.lift)
+        } catch (error: RuntimeException) {
+            Log.w("BetterGI.Gesture", "无法续接已有触点", error)
+            pendingInstants.clear()
+            pendingHoldChange = false
+            pendingDowns.clear()
+            handler.removeCallbacks(renew)
+            releaseUncertain = true
+            fingers.values.forEach {
+                if (it.stroke != null) {
+                    it.lift = true
+                    it.x = it.endX
+                    it.y = it.endY
+                }
+            }
+            safety.requireRecovery(safetyEpoch, "触点续接失败")
+            if (releasing) finishRelease(false)
+            return false
         }
         val total = prepared.size + instants.size
         if (total == 0) return true
         if (total > GestureDescription.getMaxStrokeCount()) {
-            if (releasing) finishRelease(false)
-            return false
+            return rejectDispatch(
+                releasingReason = "抬手派发被拒绝",
+                inputReason = "手势派发被拒绝",
+            )
         }
         val builder = GestureDescription.Builder()
         prepared.forEach { builder.addStroke(it.second) }
@@ -297,24 +408,29 @@ class GestureComposer internal constructor(
         val gen = generation
         dispatching = true
         val lifted = prepared.filter { it.first.lift }
-        val accepted = dispatchGesture(
-            builder.build(),
-            object : AccessibilityService.GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    handler.post { onDispatchCompleted(gen, lifted) }
-                }
+        val accepted = try {
+            dispatchGesture(
+                builder.build(),
+                object : AccessibilityService.GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        handler.post { onDispatchCompleted(gen, lifted) }
+                    }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    handler.post { onExternalCancel(gen) }
-                }
-            },
-            handler,
-        )
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        handler.post { onExternalCancel(gen) }
+                    }
+                },
+                handler,
+            )
+        } catch (error: RuntimeException) {
+            Log.w("BetterGI.Gesture", "手势派发异常", error)
+            false
+        }
         if (!accepted) {
-            dispatching = false
-            // 拒绝提交时旧笔画仍可能按住，保留记录供再次释放，不能直接清空。
-            if (releasing) finishRelease(false)
-            return false
+            return rejectDispatch(
+                releasingReason = "抬手派发被拒绝",
+                inputReason = "手势派发被拒绝",
+            )
         }
         freshPointersInStream += freshCount
         prepared.forEach { (finger, stroke) ->
@@ -326,6 +442,32 @@ class GestureComposer internal constructor(
         }
         scheduleRenew()
         return true
+    }
+
+    private fun rejectDispatch(releasingReason: String, inputReason: String): Boolean {
+        dispatching = false
+        pendingInstants.clear()
+        pendingHoldChange = false
+        pendingDowns.clear()
+        handler.removeCallbacks(renew)
+        val hasUnclearedTouch = fingers.values.any { it.stroke != null }
+        if (releasing || hasUnclearedTouch) {
+            val reason = if (releasing) releasingReason else inputReason
+            safety.requireRecovery(safetyEpoch, reason)
+            fingers.values.forEach { finger ->
+                if (finger.stroke != null) {
+                    finger.lift = true
+                    finger.x = finger.endX
+                    finger.y = finger.endY
+                    finger.segmentMs = LIFT_MS
+                }
+            }
+            fingers.values.removeAll { it.stroke == null }
+            if (releasing) finishRelease(false)
+        } else {
+            fingers.values.removeAll { it.stroke == null }
+        }
+        return false
     }
 
     /**
@@ -344,49 +486,83 @@ class GestureComposer internal constructor(
             Log.w("BetterGI.Gesture", "重新分配触点前无法确认旧笔画释放", error)
             pendingInstants.clear()
             pendingHoldChange = false
+            pendingDowns.clear()
             releaseUncertain = true
+            safety.requireRecovery(safetyEpoch, "触点续接失败")
             finishRelease(false)
             return false
         }
         val gen = ++generation
         dispatching = true
-        val accepted = dispatchGesture(builder.build(), object : AccessibilityService.GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                handler.post {
-                    if (gen != generation) return@post
-                    dispatching = false
-                    freshPointersInStream = 0
-                    fingers.values.forEach { it.stroke = null }
-                    fingers.values.removeAll { it.lift }
-                    if (releasing || releaseFailed) {
-                        fingers.clear()
-                        pendingInstants.clear()
-                        pendingHoldChange = false
-                        finishRelease(true)
-                    } else {
-                        pendingHoldChange = false
-                        emit(pendingInstants.removeFirstOrNull() ?: emptyList())
+        val accepted = try {
+            dispatchGesture(builder.build(), object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    handler.post {
+                        if (gen != generation) return@post
+                        dispatching = false
+                        if (closed) {
+                            safety.recordRelease(safetyEpoch, true)
+                            return@post
+                        }
+                        freshPointersInStream = 0
+                        fingers.values.forEach { it.stroke = null }
+                        fingers.values.removeAll { it.lift }
+                        if (releasing || releaseFailed || safety.snapshot().manualRecoveryRequired) {
+                            fingers.clear()
+                            pendingInstants.clear()
+                            pendingHoldChange = false
+                            pendingDowns.clear()
+                            if (releasing) finishRelease(true) else safety.recordRelease(safetyEpoch, true)
+                        } else {
+                            pendingHoldChange = false
+                            val pendingPresses = LinkedHashMap(pendingDowns)
+                            pendingDowns.clear()
+                            pendingPresses.forEach { (id, point) ->
+                                if (!fingers.containsKey(id)) {
+                                    fingers[id] = Finger(id, point.first, point.second)
+                                }
+                            }
+                            emit(pendingInstants.removeFirstOrNull() ?: emptyList())
+                        }
                     }
                 }
-            }
 
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                handler.post {
-                    if (gen != generation) return@post
-                    dispatching = false
-                    pendingInstants.clear()
-                    pendingHoldChange = false
-                    handler.removeCallbacks(renew)
-                    releaseUncertain = true
-                    finishRelease(false)
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    handler.post {
+                        if (gen != generation) return@post
+                        dispatching = false
+                        if (closed) return@post
+                        pendingInstants.clear()
+                        pendingHoldChange = false
+                        pendingDowns.clear()
+                        handler.removeCallbacks(renew)
+                        releaseUncertain = true
+                        safety.requireRecovery(safetyEpoch, "预算重建被取消")
+                        finishRelease(false)
+                    }
                 }
-            }
-        }, handler)
+            }, handler)
+        } catch (error: RuntimeException) {
+            Log.w("BetterGI.Gesture", "预算重建派发异常", error)
+            false
+        }
         if (!accepted) {
             dispatching = false
             pendingInstants.clear()
             pendingHoldChange = false
-            finishRelease(false)
+            pendingDowns.clear()
+            handler.removeCallbacks(renew)
+            fingers.values.forEach { finger ->
+                if (finger.stroke != null) {
+                    finger.lift = true
+                    finger.x = finger.endX
+                    finger.y = finger.endY
+                    finger.segmentMs = LIFT_MS
+                }
+            }
+            fingers.values.removeAll { it.stroke == null }
+            safety.requireRecovery(safetyEpoch, "预算重建被拒绝")
+            if (releasing) finishRelease(false)
         }
         return accepted
     }
@@ -398,17 +574,37 @@ class GestureComposer internal constructor(
     ) {
         if (gen != generation) return
         dispatching = false
-        lifted.forEach { (finger, stroke) ->
-            if (fingers[finger.id] === finger && finger.stroke === stroke) fingers.remove(finger.id)
+        if (closed) {
+            if (lifted.isNotEmpty()) safety.recordRelease(safetyEpoch, true)
+            return
         }
-        if (releasing || releaseFailed) {
+        var pendingDownApplied = false
+        lifted.forEach { (finger, stroke) ->
+            if (fingers[finger.id] !== finger || finger.stroke !== stroke) return@forEach
+            fingers.remove(finger.id)
+            val pending = pendingDowns.remove(finger.id)
+            if (pending != null && !releasing && !releaseFailed &&
+                !safety.snapshot().manualRecoveryRequired
+            ) {
+                fingers[finger.id] = Finger(finger.id, pending.first, pending.second)
+                pendingDownApplied = true
+            }
+        }
+        if (releasing) {
             pendingInstants.clear()
             pendingHoldChange = false
             if (fingers.isEmpty()) finishRelease(true) else emitRelease()
             return
         }
+        if (releaseFailed || safety.snapshot().manualRecoveryRequired) {
+            pendingInstants.clear()
+            pendingHoldChange = false
+            pendingDowns.clear()
+            if (lifted.isNotEmpty() && fingers.isEmpty()) safety.recordRelease(safetyEpoch, true)
+            return
+        }
         val instant = pendingInstants.removeFirstOrNull()
-        if (instant != null || pendingHoldChange) {
+        if (instant != null || pendingHoldChange || pendingDownApplied) {
             pendingHoldChange = false
             emit(instant ?: emptyList())
         }
@@ -417,27 +613,27 @@ class GestureComposer internal constructor(
     private fun onExternalCancel(gen: Int) {
         if (gen != generation) return
         dispatching = false
+        if (closed) return
         pendingInstants.clear()
         pendingHoldChange = false
-        if (releasing || releaseFailed || fingers.values.any { it.lift }) {
-            // 清理被取消不能重建按住，也不能把取消回调当作抬手完成。
-            handler.removeCallbacks(renew)
-            releaseUncertain = true
-            finishRelease(false)
-            return
+        pendingDowns.clear()
+        val cleanupCancelled = releasing || fingers.values.any { it.lift }
+        val hasUnclearedTouch = fingers.values.any { it.stroke != null }
+        if (!cleanupCancelled && !hasUnclearedTouch) return
+        handler.removeCallbacks(renew)
+        fingers.values.forEach {
+            if (it.stroke != null) {
+                it.lift = true
+                it.x = it.endX
+                it.y = it.endY
+            }
         }
-        Log.w("BetterGI.Gesture", "手势被取消，重建持续触点 count=${fingers.size}")
-        fingers.values.forEach { it.stroke = null }
-        if (fingers.isEmpty()) return
-        externalRestarts += 1
-        if (externalRestarts > MAX_EXTERNAL_RESTARTS) {
-            fingers.clear()
-            handler.removeCallbacks(renew)
-            releaseUncertain = true
-            finishRelease(false)
-            return
-        }
-        emit()
+        releaseUncertain = true
+        safety.requireRecovery(
+            safetyEpoch,
+            if (cleanupCancelled) "抬手被取消" else "手势被系统取消",
+        )
+        finishRelease(false)
     }
 
     /** 定期检查待续接状态；静止时由 emit 跳过，不能派发空续段。 */
@@ -458,13 +654,7 @@ class GestureComposer internal constructor(
         if (previous == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return GestureDescription.StrokeDescription(path, startMs, duration, willContinue)
         }
-        return try {
-            previous.continueStroke(path, 0, duration, willContinue)
-        } catch (e: IllegalStateException) {
-            // 清理中的笔画不能续接时不能退化为新点按，否则会在原落点又点一次。
-            if (releasing || releaseFailed) throw e
-            GestureDescription.StrokeDescription(path, startMs, duration, willContinue)
-        }
+        return previous.continueStroke(path, 0, duration, willContinue)
     }
 
     private fun dispatchSimple(path: Path, duration: Long): Boolean {
@@ -473,14 +663,19 @@ class GestureComposer internal constructor(
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         val gen = ++generation
         dispatching = true
-        val accepted = dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                handler.post { onDispatchCompleted(gen) }
-            }
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                handler.post { onExternalCancel(gen) }
-            }
-        }, handler)
+        val accepted = try {
+            dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    handler.post { onDispatchCompleted(gen) }
+                }
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    handler.post { onExternalCancel(gen) }
+                }
+            }, handler)
+        } catch (error: RuntimeException) {
+            Log.w("BetterGI.Gesture", "手势派发异常", error)
+            false
+        }
         if (!accepted) dispatching = false
         return accepted
     }
@@ -499,7 +694,10 @@ class GestureComposer internal constructor(
                 latch.countDown()
             }
         }
-        if (!posted || !latch.await(SYNC_TIMEOUT_MS, TimeUnit.MILLISECONDS)) return false
+        if (!posted || !latch.await(SYNC_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            if (!closed) safety.requireRecovery(safetyEpoch, "手势确认渠道超时")
+            return false
+        }
         return result.get()
     }
 
@@ -514,7 +712,6 @@ class GestureComposer internal constructor(
 
         /** 续接手势里新笔画的起始时刻，见类注释第 2 条。 */
         const val FRESH_STROKE_DELAY_MS = 1L
-        const val MAX_EXTERNAL_RESTARTS = 3
         const val SYNC_TIMEOUT_MS = 3000L
         const val POINTER_STREAM_BUDGET = 8
 
