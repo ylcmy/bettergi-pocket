@@ -77,6 +77,24 @@ data class CaptureEvidenceSnapshot(
     val lastArrivalElapsedMs: Long? = null,
 )
 
+internal class ForegroundPermitGuard(
+    private val evidence: ForegroundEvidenceAuthority,
+    private val permits: InputPermitAuthority,
+    private val onRevoked: (String) -> Unit,
+) {
+    inline fun <T> refresh(update: () -> T): T {
+        // A late refresh must not hide an expired frame or window before revocation.
+        enforce()
+        return update().also { enforce() }
+    }
+
+    fun enforce() {
+        val active = permits.activePermit() ?: return
+        val reason = evidence.businessInputBlockReason(active.packageName) ?: return
+        if (permits.revoke(active)) onRevoked(reason)
+    }
+}
+
 class ForegroundEvidenceAuthority(
     private val selfPackage: String,
     private val nowElapsedMs: () -> Long,

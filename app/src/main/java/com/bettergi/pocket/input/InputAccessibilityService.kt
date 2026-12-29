@@ -207,9 +207,10 @@ class InputAccessibilityService : AccessibilityService() {
     }
 
     private fun onCaptureFrame(metadata: CaptureFrameMetadata) {
-        if (!captureLiveness.onFrame(metadata)) return
-        foregroundEvidence.onCaptureFrame(metadata, SystemClock.elapsedRealtime())
-        enforceActivePermit()
+        foregroundGuard.refresh {
+            if (!captureLiveness.onFrame(metadata)) return
+            foregroundEvidence.onCaptureFrame(metadata)
+        }
     }
 
     private fun onCaptureSessionStopped(sessionId: Long) {
@@ -224,7 +225,7 @@ class InputAccessibilityService : AccessibilityService() {
 
     private fun onCaptureVisibility(sessionId: Long, visible: Boolean) {
         foregroundEvidence.captureVisibility(sessionId, visible)
-        enforceActivePermit()
+        foregroundGuard.enforce()
         captureHandler.post { if (instance === this) refreshForegroundNow() }
     }
 
@@ -252,6 +253,7 @@ class InputAccessibilityService : AccessibilityService() {
                 }
             }
             val bounds = displaySize?.let { IntRect(0, 0, it.width, it.height) }
+            foregroundGuard.enforce()
             val state = foregroundEvidence.observeWindows(
                 displaySize = displaySize,
                 windows = listOf(
@@ -278,17 +280,18 @@ class InputAccessibilityService : AccessibilityService() {
                     ),
                 )
             }
-            publishAndEnforce(state, notify)
+            foregroundGuard.enforce()
+            publishForeground(state, notify)
             return
         }
 
         val locked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false ||
             getSystemService(android.os.PowerManager::class.java)?.isInteractive != true
-        publishAndEnforce(foregroundEvidence.observeProjection(displaySize, locked), notify)
+        val state = foregroundGuard.refresh { foregroundEvidence.observeProjection(displaySize, locked) }
+        publishForeground(state, notify)
     }
 
-    private fun publishAndEnforce(state: ForegroundState, notify: Boolean) {
-        enforceActivePermit()
+    private fun publishForeground(state: ForegroundState, notify: Boolean) {
         val previous = lastPublishedForeground
         lastPublishedForeground = state
         if (!notify) return
@@ -302,22 +305,15 @@ class InputAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun enforceActivePermit() {
-        val active = permitAuthority.activePermit() ?: return
-        val reason = foregroundEvidence.businessInputBlockReason(
-            active.packageName,
-            SystemClock.elapsedRealtime(),
-        ) ?: return
-        if (permitAuthority.revoke(active)) {
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                composer?.releaseAll()
-            } else {
-                captureHandler.post {
-                    if (instance === this) composer?.releaseAll()
-                }
+    private val foregroundGuard = ForegroundPermitGuard(foregroundEvidence, permitAuthority) { reason ->
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            composer?.releaseAll()
+        } else {
+            captureHandler.post {
+                if (instance === this) composer?.releaseAll()
             }
-            requestMainStop(reason)
         }
+        requestMainStop(reason)
     }
 
     private fun currentDisplaySize(): IntSize? {
@@ -376,7 +372,8 @@ class InputAccessibilityService : AccessibilityService() {
                 if (debugForegroundPackage == null && outcome.success &&
                     foregroundEvidence.completeUsageQuery(ticket, outcome.observation)
                 ) {
-                    publishAndEnforce(foregroundEvidence.snapshot(), notify = true)
+                    foregroundGuard.enforce()
+                    publishForeground(foregroundEvidence.snapshot(), notify = true)
                 }
             }
         }
