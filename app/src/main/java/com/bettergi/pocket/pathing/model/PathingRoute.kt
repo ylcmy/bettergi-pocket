@@ -136,6 +136,7 @@ data class PathingRoute(
 data class PathingResult(
     val isSuccess: Boolean,
     val errorMessage: String?,
+    val abortBatch: Boolean = false,
 )
 
 object PathingRoutes {
