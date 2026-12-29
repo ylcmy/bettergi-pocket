@@ -194,6 +194,8 @@ class GestureStreamInstrumentedTest {
                 val epoch = InputAccessibilityService.touchSafety.currentEpoch()
                 InputAccessibilityService.touchSafety.recordRelease(epoch, false)
 
+                // 持锁会阻塞前台轮询并使测试帧过期，按停止流程先撤销许可，再并发清理原批次。
+                assertTrue(InputAccessibilityService.revokePermit(permit))
                 val lockFile = File(
                     context.filesDir,
                     "input_touch_safety.state.lock",
@@ -264,11 +266,10 @@ class GestureStreamInstrumentedTest {
                 assertTrue(fallbackDone.await(2, TimeUnit.SECONDS))
                 fallback.join(2000)
                 assertNull(fallbackError.get())
-                releaseTask.get(3, TimeUnit.SECONDS)
+                assertTrue("撤销后仍须确认原批次抬手", releaseTask.get(3, TimeUnit.SECONDS))
                 val recovery = InputAccessibilityService.inputRecoveryState()
                 assertTrue("concurrent release update overwrote fallback lock", recovery.required)
                 assertEquals("并发回退锁", recovery.reason)
-                assertTrue(InputAccessibilityService.revokePermit(permit))
                 assertNull(InputAccessibilityService.openPermit(InputTask.REALTIME, 800L).permit)
             } finally {
                 if (InputAccessibilityService.inputRecoveryState().required) {
