@@ -129,4 +129,37 @@ class GestureStreamInstrumentedTest {
             }
         }
     }
+
+    @Test
+    fun mainProcessFallbackLockIsVisibleToConnectedAccessibilityProcessAndRecovers() {
+        connectAndConfirmIdle()
+        assertTrue(releaseAll())
+        assertTrue(InputAccessibilityService.revokePermit(permit))
+        var fresh: InputPermit? = null
+        try {
+            assertTrue(InputAccessibilityService.touchSafety.forceRecovery("桥接失败后的安全锁定"))
+
+            val remote = InputAccessibilityService.inputRecoveryState()
+            assertTrue("existing accessibility process must read persisted fallback lock", remote.required)
+            assertEquals("桥接失败后的安全锁定", remote.reason)
+            assertNull(
+                "locked accessibility process must reject new business permits",
+                InputAccessibilityService.openPermit(InputTask.REALTIME, 700L).permit,
+            )
+
+            assertTrue(InputAccessibilityService.recoverInput())
+            assertFalse(InputAccessibilityService.inputRecoveryState().required)
+            val grant = InputAccessibilityService.openPermit(InputTask.REALTIME, 701L)
+            assertTrue(grant.reason ?: "recovery must allow a fresh permit", grant.permit != null)
+            fresh = grant.permit
+        } finally {
+            if (InputAccessibilityService.inputRecoveryState().required) {
+                InputAccessibilityService.recoverInput()
+            }
+            fresh?.let {
+                InputAccessibilityService.releaseBatchAndWait(it.batch, 3000L)
+                InputAccessibilityService.revokePermit(it)
+            }
+        }
+    }
 }
