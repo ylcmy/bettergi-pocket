@@ -109,6 +109,11 @@ class TriggerEngine internal constructor(
         scheduler.cancel()
     }
 
+    fun onInputUnavailable() {
+        lifecycleGeneration += 1
+        cancelSession()
+    }
+
     fun release() {
         stop()
         settingsSource.removeListener(settingsListener)

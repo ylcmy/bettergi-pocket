@@ -44,6 +44,7 @@ class GestureReleaseInstrumentedTest {
             inputAllowed = { !safety.snapshot().manualRecoveryRequired && safety.snapshot().releaseConfirmed },
             onUnknown = { safety.requireRecovery(safety.currentEpoch(), it) },
         ),
+        val captureHoldGate: CaptureHoldGate? = null,
     ) {
         val pending = ArrayDeque<Dispatch>()
         var accept = true
@@ -53,7 +54,7 @@ class GestureReleaseInstrumentedTest {
                 failure?.let { throw it }
                 if (accept) pending.addLast(Dispatch(gesture, callback!!))
                 accept
-            }, safety, authority)
+            }, safety, authority, captureHoldGate)
         }
 
         init {
@@ -731,6 +732,57 @@ class GestureReleaseInstrumentedTest {
             assertFalse(h.authority.validate(permit))
             assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(permit, 310, 310, 30))
             assertTrue("unknown outcome must not be replayed", h.pending.isEmpty())
+        }
+    }
+
+    @Test
+    fun expiredCaptureLivenessRejectsContinuationAndLiftsExistingHold() {
+        var live = true
+        var rejected = 0
+        val holdStates = ArrayList<Boolean>()
+        val gate = object : CaptureHoldGate {
+            override fun isLive(): Boolean = live
+            override fun onHoldChanged(active: Boolean) {
+                holdStates += active
+            }
+            override fun onHoldRejected() {
+                rejected += 1
+            }
+        }
+        val h = Harness(captureHoldGate = gate)
+        val permit = h.authority.open(InputTask.PATHING, 12L).permit!!
+        onMain {
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(permit, 100, 100))
+            assertEquals(true, holdStates.last())
+        }
+        h.finish()
+        onMain {
+            live = false
+            assertEquals(
+                DispatchReceipt.NOT_ACCEPTED,
+                h.composer.dragStep(permit, 140, 140, 30L),
+            )
+            assertFalse("stalled capture revokes the permit", h.authority.validate(permit))
+            assertEquals(1, rejected)
+            val lift = h.pending.single().gesture
+            assertFalse("existing hold is lifted in place", lift.getStroke(0).willContinue())
+        }
+        h.finish()
+        instrumentation.waitForIdleSync()
+        onMain {
+            assertFalse(h.composer.hasHold())
+            assertFalse(h.composer.manualRecoveryRequired())
+            assertTrue(h.composer.releaseConfirmed())
+            assertEquals(false, holdStates.last())
+
+            val blocked = h.authority.open(InputTask.PATHING, 13L).permit!!
+            assertEquals(
+                DispatchReceipt.NOT_ACCEPTED,
+                h.composer.padHold(blocked, 200, 200),
+            )
+            assertFalse(h.authority.validate(blocked))
+            assertEquals(2, rejected)
+            assertTrue("no touch may be injected on stale capture", h.pending.isEmpty())
         }
     }
 

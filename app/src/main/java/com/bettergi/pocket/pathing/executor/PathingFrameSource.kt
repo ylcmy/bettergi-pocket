@@ -14,6 +14,12 @@ interface PathingFrameSource {
      * @return 更新的帧，调用方释放 [CapturedBgrFrame.bgr]；超时或中断返回 null
      */
     fun acquireNewer(afterSequence: Long, timeoutMs: Long): CapturedBgrFrame?
+
+    fun acquireNewer(
+        afterSessionId: Long?,
+        afterSequence: Long,
+        timeoutMs: Long,
+    ): CapturedBgrFrame? = acquireNewer(afterSequence, timeoutMs)
 }
 
 class ScreenCaptureFrameSource(
@@ -23,5 +29,13 @@ class ScreenCaptureFrameSource(
 
     override fun acquireNewer(afterSequence: Long, timeoutMs: Long): CapturedBgrFrame? {
         return capture.acquireNewerBgr(afterSequence, timeoutMs)
+    }
+
+    override fun acquireNewer(
+        afterSessionId: Long?,
+        afterSequence: Long,
+        timeoutMs: Long,
+    ): CapturedBgrFrame? {
+        return capture.acquireNewerBgr(afterSessionId, afterSequence, timeoutMs)
     }
 }
