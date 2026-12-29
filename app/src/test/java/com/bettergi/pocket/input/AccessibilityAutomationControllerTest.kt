@@ -123,6 +123,53 @@ class AccessibilityAutomationControllerTest {
         }
     }
 
+    @Test
+    fun `guard is rechecked after passthrough preparation and rejects late scene changes`() {
+        val bridge = RecordingBridge()
+        val channel = MainInputChannel(bridge = bridge, batchIds = { 13L })
+        val main = QueuedMain()
+        var allowed = true
+        var guardChecks = 0
+        var restored = 0
+        val controller = AccessibilityAutomationController(
+            schedule = main::schedule,
+            preparePassthrough = { _, _ ->
+                allowed = false
+                true
+            },
+            restorePassthrough = { restored++ },
+        )
+        try {
+            val session = channel.open(InputTask.REALTIME)!!
+            val envelope = RealtimeActionEnvelope(
+                captureSessionId = 1L,
+                captureSequence = 2L,
+                taskGateEpoch = 3L,
+                featureKey = "AutoSkip",
+                capturedAtElapsedMs = 100L,
+                batch = session.permit.batch,
+            )
+            val result = controller.execute(
+                session,
+                ClickAction(10, 20, 40),
+                envelope,
+                guard = {
+                    guardChecks += 1
+                    allowed
+                },
+            )
+            main.next().second.invoke()
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, result.get(1, TimeUnit.SECONDS))
+            assertEquals("guard must run before and after passthrough preparation", 2, guardChecks)
+            assertEquals(1, restored)
+            assertTrue(bridge.events.none { it.startsWith("dispatch:") })
+            session.cancel()
+            waitUntil { bridge.events.contains("cleanup:13") }
+        } finally {
+            channel.close()
+        }
+    }
+
     private fun waitUntil(condition: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
         while (!condition()) {

@@ -147,6 +147,41 @@ class CaptureLivenessCoordinatorTest {
         assertEquals("stale task must not post another deadline", 2, posted.size)
     }
 
+    @Test
+    fun `realtime action requires the exact live capture session frame and freshness`() {
+        var now = 1_000L
+        val coordinator = CaptureLivenessCoordinator(
+            nowElapsedMs = { now },
+            scheduler = CaptureDeadlineScheduler { _, _ -> CaptureScheduledTask {} },
+            onStalled = {},
+        )
+        coordinator.onSessionStarted(CaptureSessionInfo(7L, 100, 200, 1_000L))
+        assertTrue(coordinator.onFrame(metadata(7L, 1L, 1_100L)))
+        val envelope = RealtimeActionEnvelope(
+            captureSessionId = 7L,
+            captureSequence = 1L,
+            taskGateEpoch = 4L,
+            featureKey = "AutoSkip",
+            capturedAtElapsedMs = 1_100L,
+            batch = InputBatch("conn", 1L),
+        )
+
+        now = 1_600L
+        assertTrue(coordinator.allowsRealtimeAction(envelope, now))
+        assertTrue(!coordinator.allowsRealtimeAction(envelope.copy(captureSessionId = 8L), now))
+        assertTrue(!coordinator.allowsRealtimeAction(envelope.copy(captureSequence = 2L), now))
+
+        assertTrue(coordinator.onFrame(metadata(7L, 2L, 1_200L)))
+        assertTrue(
+            "a newer frame invalidates the source frame before actual dispatch",
+            !coordinator.allowsRealtimeAction(envelope, 1_250L),
+        )
+
+        val fresh = envelope.copy(captureSequence = 2L, capturedAtElapsedMs = 1_200L)
+        assertTrue(coordinator.allowsRealtimeAction(fresh, 1_700L))
+        assertTrue(!coordinator.allowsRealtimeAction(fresh, 1_701L))
+    }
+
     private fun metadata(sessionId: Long, sequence: Long, arrival: Long) =
         CaptureFrameMetadata(sessionId, sequence, arrival, 100, 200)
 }

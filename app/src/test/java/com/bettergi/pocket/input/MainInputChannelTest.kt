@@ -24,6 +24,7 @@ class MainInputChannelTest {
         var serviceConnection = "conn-1"
         var activePermit: InputPermit? = null
         var enforceActivePermit = false
+        val envelopes = CopyOnWriteArrayList<RealtimeActionEnvelope?>()
         private var connectionGeneration = 1
 
         fun reconnectService() {
@@ -65,6 +66,15 @@ class MainInputChannelTest {
             if (throwOnDispatch) error("bridge timeout")
             if (enforceActivePermit && activePermit != permit) return DispatchReceipt.NOT_ACCEPTED
             return nextDispatchReceipt
+        }
+
+        override fun dispatch(
+            permit: InputPermit,
+            gesture: InputGesture,
+            envelope: RealtimeActionEnvelope?,
+        ): DispatchReceipt {
+            envelopes += envelope
+            return dispatch(permit, gesture)
         }
     }
 
@@ -284,6 +294,30 @@ class MainInputChannelTest {
             assertEquals(DispatchReceipt.NOT_ACCEPTED, queued.get(2, TimeUnit.SECONDS))
             assertFalse(stale.isActive())
             assertEquals("queued action must not be sent after rejection", 1, bridge.events.count { it.startsWith("dispatch:") })
+        } finally {
+            channel.close()
+        }
+    }
+
+    @Test
+    fun `realtime action envelope stays attached to its dispatch request`() {
+        val bridge = RecordingBridge()
+        val channel = MainInputChannel(bridge = bridge, batchIds = { 95L })
+        try {
+            val session = channel.open(InputTask.REALTIME)!!
+            val envelope = RealtimeActionEnvelope(
+                captureSessionId = 7L,
+                captureSequence = 3L,
+                taskGateEpoch = 11L,
+                featureKey = "AutoSkip",
+                capturedAtElapsedMs = 1_234L,
+                batch = session.permit.batch,
+            )
+            assertEquals(
+                DispatchReceipt.ACCEPTED,
+                session.dispatch(InputGesture.Tap(10, 20), envelope).get(2, TimeUnit.SECONDS),
+            )
+            assertEquals(envelope, bridge.envelopes.single())
         } finally {
             channel.close()
         }

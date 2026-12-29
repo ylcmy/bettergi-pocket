@@ -18,38 +18,68 @@ internal object AccessibilityInputBridge : InputBridge {
     }
 
     override fun dispatch(permit: InputPermit, gesture: InputGesture): DispatchReceipt {
+        return dispatch(permit, gesture, envelope = null)
+    }
+
+    override fun dispatch(
+        permit: InputPermit,
+        gesture: InputGesture,
+        envelope: RealtimeActionEnvelope?,
+    ): DispatchReceipt {
         return when (gesture) {
             is InputGesture.Tap ->
-                InputAccessibilityService.tap(permit, gesture.x, gesture.y, gesture.durationMs)
+                InputAccessibilityService.tap(permit, gesture.x, gesture.y, gesture.durationMs, envelope)
             is InputGesture.PadHold ->
-                InputAccessibilityService.padHold(permit, gesture.x, gesture.y)
+                if (envelope == null) InputAccessibilityService.padHold(permit, gesture.x, gesture.y)
+                else DispatchReceipt.NOT_ACCEPTED
             InputGesture.PadRelease ->
-                InputAccessibilityService.padRelease(permit)
+                if (envelope == null) InputAccessibilityService.padRelease(permit)
+                else DispatchReceipt.NOT_ACCEPTED
             is InputGesture.ButtonDown ->
-                InputAccessibilityService.buttonDown(permit, gesture.id, gesture.x, gesture.y)
+                if (envelope == null) {
+                    InputAccessibilityService.buttonDown(permit, gesture.id, gesture.x, gesture.y)
+                } else {
+                    DispatchReceipt.NOT_ACCEPTED
+                }
             is InputGesture.ButtonUp ->
-                InputAccessibilityService.buttonUp(permit, gesture.id)
-            is InputGesture.Swipe -> InputAccessibilityService.swipe(
-                permit,
-                gesture.x1,
-                gesture.y1,
-                gesture.x2,
-                gesture.y2,
-                gesture.durationMs,
-            )
-            is InputGesture.Pinch -> InputAccessibilityService.pinch(
-                permit,
-                gesture.centerX,
-                gesture.centerY,
-                gesture.startSpan,
-                gesture.endSpan,
-                gesture.durationMs,
-            )
+                if (envelope == null) InputAccessibilityService.buttonUp(permit, gesture.id)
+                else DispatchReceipt.NOT_ACCEPTED
+            is InputGesture.Swipe -> if (envelope == null) {
+                InputAccessibilityService.swipe(
+                    permit = permit,
+                    x1 = gesture.x1,
+                    y1 = gesture.y1,
+                    x2 = gesture.x2,
+                    y2 = gesture.y2,
+                    durationMs = gesture.durationMs,
+                )
+            } else {
+                DispatchReceipt.NOT_ACCEPTED
+            }
+            is InputGesture.Pinch -> if (envelope == null) {
+                InputAccessibilityService.pinch(
+                    permit = permit,
+                    centerX = gesture.centerX,
+                    centerY = gesture.centerY,
+                    startSpan = gesture.startSpan,
+                    endSpan = gesture.endSpan,
+                    durationMs = gesture.durationMs,
+                )
+            } else {
+                DispatchReceipt.NOT_ACCEPTED
+            }
             is InputGesture.DragBegin ->
-                InputAccessibilityService.dragBegin(permit, gesture.x, gesture.y)
+                if (envelope == null) InputAccessibilityService.dragBegin(permit, gesture.x, gesture.y)
+                else DispatchReceipt.NOT_ACCEPTED
             is InputGesture.DragStep ->
-                InputAccessibilityService.dragStep(permit, gesture.x, gesture.y, gesture.durationMs)
-            InputGesture.DragEnd -> InputAccessibilityService.dragEnd(permit)
+                if (envelope == null) {
+                    InputAccessibilityService.dragStep(permit, gesture.x, gesture.y, gesture.durationMs)
+                } else {
+                    DispatchReceipt.NOT_ACCEPTED
+                }
+            InputGesture.DragEnd ->
+                if (envelope == null) InputAccessibilityService.dragEnd(permit)
+                else DispatchReceipt.NOT_ACCEPTED
         }
     }
 }

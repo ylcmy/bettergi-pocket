@@ -1,60 +1,87 @@
 package com.bettergi.pocket.feature.autoskip
 
 import android.util.Log
-import com.bettergi.pocket.input.ActionEmitter
 import com.bettergi.pocket.input.ClickAction
+import com.bettergi.pocket.recognition.CaptureContent
 import com.bettergi.pocket.recognition.RecognitionAssets
 import com.bettergi.pocket.recognition.area.Region
 import com.bettergi.pocket.settings.TriggerSettings
+import com.bettergi.pocket.trigger.FeatureDecision
 import com.bettergi.pocket.trigger.FeatureTick
+import com.bettergi.pocket.trigger.TriggerPriority
 import com.bettergi.pocket.trigger.TriggerFeature
 import com.bettergi.pocket.trigger.screenBottomCenter
 
+internal data class AutoSkipObservation(
+    val hitCount: Int,
+    val topOption: Region?,
+)
+
+internal fun interface AutoSkipVision {
+    fun observe(content: CaptureContent): AutoSkipObservation?
+}
+
 /**
  * 自动对话：匹配到对话历史后视为正在剧情中；
- * 可快速点击屏幕下方继续，并点击最上方的对话选项。
+ * 有选项时只选择最上方的对话选项，只有无可选选项时才请求快进。
  */
-class AutoSkipFeature(
-    private val assets: RecognitionAssets,
+class AutoSkipFeature internal constructor(
+    private val vision: AutoSkipVision,
     private val events: AutoSkipEvents? = null,
 ) : TriggerFeature {
-    override val key: String = "AutoSkip"
+    constructor(
+        assets: RecognitionAssets,
+        events: AutoSkipEvents? = null,
+    ) : this(
+        vision = AutoSkipVision { content ->
+            if (!isDialogueScene(content, assets)) return@AutoSkipVision null
+            val chatIcon = assets.get(TASK_NAME, "ChatIcon", content.captureRectArea)
+            val hits = content.findMulti(chatIcon)
+            AutoSkipObservation(hits.size, selectTopChatIcon(hits))
+        },
+        events = events,
+    )
 
-    @Volatile
-    private var nextOptionClickAtMs: Long = 0L
+    override val key: String = "AutoSkip"
+    override val priority: Int = TriggerPriority.AUTO_SKIP
 
     override fun isEnabled(settings: TriggerSettings): Boolean =
         settings.screenShareEnabled && settings.autoSkipEnabled
 
-    override fun onTick(tick: FeatureTick, settings: TriggerSettings, actions: ActionEmitter) {
-        val content = tick.content ?: return
-        if (!isDialogueScene(content, assets)) return
+    override fun onTick(tick: FeatureTick, settings: TriggerSettings): FeatureDecision {
+        val content = tick.content ?: return FeatureDecision.Miss
+        val observation = vision.observe(content) ?: return FeatureDecision.Miss
         events?.onTalkHistoryMatched()
 
-        if (settings.quickSkipDialogueEnabled) {
-            val (skipX, skipY) = screenBottomCenter(tick.screenWidth, tick.screenHeight)
-            actions.emit(ClickAction(skipX, skipY))
+        val top = observation.topOption
+        if (top != null) {
+            val (topX, topY) = top.centerOnNativeCapture()
+            events?.onChatIconsRecognized(observation.hitCount, topX, topY)
+            Log.i(TAG, "click top chat icon at $topX,$topY score=${top.matchScore} count=${observation.hitCount}")
+            events?.onChatIconClicked(topX, topY)
+            return FeatureDecision.RequestAction(
+                action = ClickAction(topX, topY),
+                cooldownMs = OPTION_CLICK_COOLDOWN_MS,
+                cooldownKey = COOLDOWN_OPTION,
+            )
         }
-
-        val chatIcon = assets.get(TASK_NAME, "ChatIcon", content.captureRectArea)
-        val hits = content.findMulti(chatIcon)
-        val top = selectTopChatIcon(hits) ?: return
-        val (topX, topY) = top.centerOnNativeCapture()
-        events?.onChatIconsRecognized(hits.size, topX, topY)
-
-        val now = System.currentTimeMillis()
-        if (now < nextOptionClickAtMs) return
-
-        Log.i(TAG, "click top chat icon at $topX,$topY score=${top.matchScore} count=${hits.size}")
-        actions.emit(ClickAction(topX, topY))
-        events?.onChatIconClicked(topX, topY)
-        nextOptionClickAtMs = now + OPTION_CLICK_COOLDOWN_MS
+        if (!settings.quickSkipDialogueEnabled) {
+            return FeatureDecision.HitNoAction("dialogue_without_option")
+        }
+        val (skipX, skipY) = screenBottomCenter(tick.screenWidth, tick.screenHeight)
+        return FeatureDecision.RequestAction(
+            action = ClickAction(skipX, skipY),
+            cooldownMs = 0L,
+            cooldownKey = COOLDOWN_SKIP,
+        )
     }
 
     companion object {
         const val TASK_NAME = "AutoSkip"
+        const val OPTION_CLICK_COOLDOWN_MS = 400L
+        private const val COOLDOWN_OPTION = "option"
+        private const val COOLDOWN_SKIP = "skip"
         private const val TAG = "BetterGI.AutoSkip"
-        private const val OPTION_CLICK_COOLDOWN_MS = 400L
 
         fun selectTopChatIcon(hits: List<Region>): Region? = hits.minByOrNull { it.y }
     }
