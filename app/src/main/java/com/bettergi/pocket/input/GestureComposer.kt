@@ -687,7 +687,7 @@ class GestureComposer internal constructor(
     ): Boolean {
         if (envelope.batch != permit.batch) return false
         return try {
-            realtimeActionGuard?.invoke(envelope) ?: true
+            realtimeActionGuard?.invoke(envelope) == true
         } catch (_: RuntimeException) {
             false
         }

@@ -14,6 +14,7 @@ import com.bettergi.pocket.input.InputSession
 import com.bettergi.pocket.input.InputTask
 import com.bettergi.pocket.input.MainInputChannel
 import com.bettergi.pocket.input.RealtimeActionEnvelope
+import com.bettergi.pocket.input.RealtimeGrant
 import com.bettergi.pocket.input.sharedInputChannel
 import com.bettergi.pocket.pathing.TaskGate
 import com.bettergi.pocket.pathing.TaskGateSnapshot
@@ -61,9 +62,9 @@ class TriggerEngine internal constructor(
         settingsSource = object : TriggerSettingsSource {
             override fun get(): TriggerSettings = settingsRepository.get()
             override fun addListener(listener: (TriggerSettings) -> Unit) =
-                settingsRepository.addListener(listener)
+                settingsRepository.addInputListener(listener)
             override fun removeListener(listener: (TriggerSettings) -> Unit) =
-                settingsRepository.removeListener(listener)
+                settingsRepository.removeInputListener(listener)
         },
         captureSource = object : TriggerCaptureSource {
             override fun isRunning(): Boolean = captureController.isRunning()
@@ -79,11 +80,8 @@ class TriggerEngine internal constructor(
     )
 
     private class PendingAction(
-        val id: Long,
-        val featureKey: String,
+        val grant: RealtimeGrant,
         val session: InputSession,
-        val settings: TriggerSettings,
-        val taskGateEpoch: Long,
         val captureSessionId: Long,
         val cooldownKey: String,
         val cooldownMs: Long,
@@ -99,7 +97,6 @@ class TriggerEngine internal constructor(
     private val lifecycleGeneration = AtomicLong(0L)
     private val pendingActions = HashMap<String, PendingAction>()
     private val cooldownUntilMs = HashMap<String, Long>()
-    private var nextRequestId = 0L
 
     @Volatile
     private var running = false
@@ -119,8 +116,7 @@ class TriggerEngine internal constructor(
     private var lastConsumedSequence = 0L
 
     private val settingsListener: (TriggerSettings) -> Unit = { settings ->
-        val current = session
-        if (current != null && settings != sessionSettings) {
+        if (settings != sessionSettings) {
             lifecycleGeneration.incrementAndGet()
             cancelSession()
         }
@@ -370,11 +366,12 @@ class TriggerEngine internal constructor(
             val coolingUntil = cooldownUntilMs[cooldownKey]
             if (decision.cooldownMs > 0L && coolingUntil != null && now < coolingUntil) return
             val item = PendingAction(
-                id = ++nextRequestId,
-                featureKey = feature.key,
+                grant = RealtimeGrant(gate.epoch, feature.key) {
+                    running && session === activeSession && activeSession.isActive() &&
+                        taskGateSnapshot().let { !it.exclusiveRunning && it.epoch == gate.epoch } &&
+                        settingsSource.get() == settings && feature.isEnabled(settings)
+                },
                 session = activeSession,
-                settings = settings,
-                taskGateEpoch = gate.epoch,
                 captureSessionId = metadata.sessionId,
                 cooldownKey = cooldownKey,
                 cooldownMs = decision.cooldownMs,
@@ -389,6 +386,7 @@ class TriggerEngine internal constructor(
             featureKey = feature.key,
             capturedAtElapsedMs = metadata.arrivalElapsedMs,
             batch = activeSession.permit.batch,
+            grant = pending.grant,
         )
         val future = try {
             actionController.execute(
@@ -396,7 +394,7 @@ class TriggerEngine internal constructor(
                 decision.action,
                 envelope,
                 guard = { candidate ->
-                    allowsEnvelope(candidate, feature, settings, activeSession)
+                    allowsEnvelope(candidate, pending)
                 },
             )
         } catch (error: Exception) {
@@ -406,52 +404,38 @@ class TriggerEngine internal constructor(
         }
         future.whenComplete { receipt, error ->
             val accepted = error == null && receipt == DispatchReceipt.ACCEPTED
-            val current = clearPendingIfCurrent(pending)
-            if (accepted && current && isPendingStillCurrent(pending) && pending.cooldownMs > 0L) {
-                val until = elapsedRealtimeMs() + pending.cooldownMs
-                synchronized(stateLock) {
-                    val previous = cooldownUntilMs[pending.cooldownKey] ?: Long.MIN_VALUE
-                    if (until > previous) cooldownUntilMs[pending.cooldownKey] = until
+            try {
+                if (accepted && pending.cooldownMs > 0L && isPendingStillCurrent(pending)) {
+                    val until = elapsedRealtimeMs() + pending.cooldownMs
+                    synchronized(stateLock) {
+                        val previous = cooldownUntilMs[pending.cooldownKey] ?: Long.MIN_VALUE
+                        if (until > previous) cooldownUntilMs[pending.cooldownKey] = until
+                    }
                 }
+            } finally {
+                clearPendingIfCurrent(pending)
             }
         }
     }
 
-    private fun clearPendingIfCurrent(pending: PendingAction): Boolean = synchronized(stateLock) {
-        if (pendingActions[pending.featureKey]?.id == pending.id) {
-            pendingActions.remove(pending.featureKey)
-            true
-        } else {
-            false
+    private fun clearPendingIfCurrent(pending: PendingAction) {
+        synchronized(stateLock) {
+            pendingActions.remove(pending.grant.featureKey, pending)
         }
     }
 
     private fun isPendingStillCurrent(pending: PendingAction): Boolean {
-        if (!running || session !== pending.session || !pending.session.isActive()) return false
-        if (!captureSource.isRunning()) return false
-        val gate = taskGateSnapshot()
-        if (gate.exclusiveRunning || gate.epoch != pending.taskGateEpoch) return false
-        val settings = settingsSource.get()
-        if (settings != pending.settings || !settings.screenShareEnabled) return false
-        val feature = featuresByKey()[pending.featureKey] ?: return false
-        if (!feature.isEnabled(settings)) return false
+        if (!pending.grant.isCurrent() || !captureSource.isRunning()) return false
         val snapshot = captureSource.snapshot() ?: return true
         return snapshot.running && snapshot.session?.sessionId == pending.captureSessionId
     }
 
     private fun allowsEnvelope(
         envelope: RealtimeActionEnvelope,
-        feature: TriggerFeature,
-        settings: TriggerSettings,
-        expectedSession: InputSession,
+        pending: PendingAction,
     ): Boolean {
-        if (!running || session !== expectedSession || !expectedSession.isActive()) return false
-        if (envelope.batch != expectedSession.permit.batch) return false
-        val gate = taskGateSnapshot()
-        if (gate.exclusiveRunning || gate.epoch != envelope.taskGateEpoch) return false
-        val currentSettings = settingsSource.get()
-        if (!currentSettings.screenShareEnabled || currentSettings != settings) return false
-        if (!feature.isEnabled(currentSettings)) return false
+        if (envelope.batch != pending.session.permit.batch) return false
+        if (!pending.grant.allows(envelope)) return false
         if (!captureSource.isRunning()) return false
         val now = elapsedRealtimeMs()
         if (now < envelope.capturedAtElapsedMs || now - envelope.capturedAtElapsedMs > MAX_ACTION_AGE_MS) {
@@ -526,11 +510,15 @@ class TriggerEngine internal constructor(
             sessionFeatureKey = null
             sessionSettings = null
         }
-        cancelled?.cancel()
+        if (cancelled != null) {
+            synchronized(stateLock) {
+                pendingActions.values.filter { it.session === cancelled }.forEach {
+                    it.grant.revoked.complete(Unit)
+                }
+            }
+            cancelled.cancel()
+        }
     }
-
-    private fun featuresByKey(): Map<String, TriggerFeature> =
-        features.associateBy { it.key }
 
     private fun keyOf(enabled: List<TriggerFeature>): String =
         enabled.joinToString(",") { "${it.priority}:${it.key}" }
