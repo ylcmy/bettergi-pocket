@@ -84,6 +84,20 @@ internal class CaptureHoldWatchdog(
     }
 
     @Synchronized
+    fun allowsRealtimeAction(
+        envelope: RealtimeActionEnvelope,
+        nowElapsedMs: Long,
+    ): Boolean {
+        val current = session ?: return false
+        if (envelope.captureSequence <= 0L) return false
+        if (current.sessionId != envelope.captureSessionId) return false
+        if (current.lastSequence != envelope.captureSequence) return false
+        if (current.lastFrameElapsedMs != envelope.capturedAtElapsedMs) return false
+        if (envelope.capturedAtElapsedMs > nowElapsedMs) return false
+        return nowElapsedMs - envelope.capturedAtElapsedMs <= timeoutMs
+    }
+
+    @Synchronized
     fun reset() {
         session = null
         holdActive = false

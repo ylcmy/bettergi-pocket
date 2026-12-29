@@ -119,8 +119,14 @@ internal class InputPermitAuthority(
     fun allowsCleanup(connection: String): Boolean = connectionId == connection
 
     @Synchronized
-    fun dispatch(permit: InputPermit, action: () -> Boolean): DispatchAttempt {
-        if (!validate(permit)) return DispatchAttempt(DispatchReceipt.NOT_ACCEPTED, reachedSystem = false)
+    fun dispatch(
+        permit: InputPermit,
+        precondition: () -> Boolean = { true },
+        action: () -> Boolean,
+    ): DispatchAttempt {
+        if (!validate(permit) || !precondition()) {
+            return DispatchAttempt(DispatchReceipt.NOT_ACCEPTED, reachedSystem = false)
+        }
         return try {
             DispatchAttempt(
                 receipt = if (action()) DispatchReceipt.ACCEPTED else DispatchReceipt.NOT_ACCEPTED,

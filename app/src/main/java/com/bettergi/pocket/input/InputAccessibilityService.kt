@@ -105,6 +105,9 @@ class InputAccessibilityService : AccessibilityService() {
             touchSafety,
             permitAuthority,
             captureHoldGate,
+            realtimeActionGuard = { envelope ->
+                captureLiveness.allowsRealtimeAction(envelope, SystemClock.elapsedRealtime())
+            },
         )
         touchSafety.onChange = { notifyStateChanged() }
         instance = this
@@ -418,7 +421,7 @@ class InputAccessibilityService : AccessibilityService() {
 
     private fun enableDebugEvidence(packageName: String, withCaptureFrames: Boolean): Boolean {
         if (!BuildConfig.DEBUG || !GenshinPackages.isSupportedGamePackage(packageName)) return false
-        if (!withCaptureFrames && debugCaptureSessionId > 0L) {
+        if (debugCaptureSessionId > 0L) {
             onCaptureSessionStopped(DEBUG_CAPTURE_SESSION_BASE + debugCaptureSessionId)
         }
         debugForegroundPackage = packageName
@@ -532,6 +535,13 @@ class InputAccessibilityService : AccessibilityService() {
         private const val KEY_CAPTURE_LAST_ARRIVAL_MS = "capture_last_arrival_ms"
         private const val KEY_WIDTH = "width"
         private const val KEY_HEIGHT = "height"
+        private const val KEY_ACTION_CAPTURE_SESSION_ID = "action_capture_session_id"
+        private const val KEY_ACTION_CAPTURE_SEQUENCE = "action_capture_sequence"
+        private const val KEY_ACTION_TASK_GATE_EPOCH = "action_task_gate_epoch"
+        private const val KEY_ACTION_FEATURE_KEY = "action_feature_key"
+        private const val KEY_ACTION_CAPTURED_AT_MS = "action_captured_at_ms"
+        private const val KEY_ACTION_BATCH_CONNECTION_ID = "action_batch_connection_id"
+        private const val KEY_ACTION_BATCH_ID = "action_batch_id"
         private const val BIND_GRACE_MS = 2000L
         private const val BIND_POLL_MS = 250L
         private const val FOREGROUND_POLL_MS = 250L
@@ -996,12 +1006,13 @@ class InputAccessibilityService : AccessibilityService() {
                 METHOD_BUTTON_UP -> handleDispatch(extras) { composer, permit ->
                     composer.buttonUp(permit, extras.string(KEY_ID))
                 }
-                METHOD_TAP -> handleDispatch(extras) { composer, permit ->
+                METHOD_TAP -> handleDispatchWithEnvelope(extras) { composer, permit, envelope ->
                     composer.tap(
                         permit,
                         extras.int(KEY_X),
                         extras.int(KEY_Y),
                         extras.long(KEY_DURATION, 50L),
+                        envelope,
                     )
                 }
                 METHOD_SWIPE -> handleDispatch(extras) { composer, permit ->
@@ -1129,10 +1140,19 @@ class InputAccessibilityService : AccessibilityService() {
             }
         }
 
-        fun tap(permit: InputPermit, x: Int, y: Int, durationMs: Long): DispatchReceipt {
-            val extras = pointBundle(x, y).apply { putLong(KEY_DURATION, durationMs) }
-            return dispatchCall(permit, METHOD_TAP, extras) { composer, granted ->
-                composer.tap(granted, x, y, durationMs)
+        fun tap(
+            permit: InputPermit,
+            x: Int,
+            y: Int,
+            durationMs: Long,
+            envelope: RealtimeActionEnvelope? = null,
+        ): DispatchReceipt {
+            val extras = pointBundle(x, y).apply {
+                putLong(KEY_DURATION, durationMs)
+                if (envelope != null) putRealtimeActionEnvelope(envelope)
+            }
+            return dispatchCall(permit, METHOD_TAP, extras, envelope) { composer, granted, requested ->
+                composer.tap(granted, x, y, durationMs, requested)
             }
         }
 
@@ -1308,13 +1328,23 @@ class InputAccessibilityService : AccessibilityService() {
             method: String,
             extras: Bundle,
             local: (GestureComposer, InputPermit) -> DispatchReceipt,
+        ): DispatchReceipt = dispatchCall(permit, method, extras, null) { composer, granted, _ ->
+            local(composer, granted)
+        }
+
+        private fun dispatchCall(
+            permit: InputPermit,
+            method: String,
+            extras: Bundle,
+            envelope: RealtimeActionEnvelope?,
+            local: (GestureComposer, InputPermit, RealtimeActionEnvelope?) -> DispatchReceipt,
         ): DispatchReceipt {
             extras.putString(KEY_CONNECTION_ID, permit.connectionId)
             extras.putLong(KEY_BATCH_ID, permit.batchId)
             extras.putString(KEY_TASK, permit.task.name)
             extras.putString(KEY_PACKAGE, permit.packageName)
             val localComposer = composer()
-            if (localComposer != null) return local(localComposer, permit)
+            if (localComposer != null) return local(localComposer, permit, envelope)
             val bundle = remoteCall(method, extras)
             val receipt = parseReceipt(bundle?.getString(KEY_RECEIPT))
             if (bundle == null || receipt == null) {
@@ -1327,11 +1357,21 @@ class InputAccessibilityService : AccessibilityService() {
         private fun handleDispatch(
             extras: Bundle?,
             block: (GestureComposer, InputPermit) -> DispatchReceipt,
+        ): Bundle = handleDispatchWithEnvelope(extras) { composer, permit, _ ->
+            block(composer, permit)
+        }
+
+        private fun handleDispatchWithEnvelope(
+            extras: Bundle?,
+            block: (GestureComposer, InputPermit, RealtimeActionEnvelope?) -> DispatchReceipt,
         ): Bundle {
             val activeComposer = composer() ?: return receiptBundle(DispatchReceipt.NOT_ACCEPTED)
             val permit = extras.permitOrNull() ?: return receiptBundle(DispatchReceipt.NOT_ACCEPTED)
+            val hasEnvelope = extras?.containsKey(KEY_ACTION_CAPTURE_SESSION_ID) == true
+            val envelope = extras.realtimeActionEnvelopeOrNull()
+            if (hasEnvelope && envelope == null) return receiptBundle(DispatchReceipt.NOT_ACCEPTED)
             val receipt = try {
-                block(activeComposer, permit)
+                block(activeComposer, permit, envelope)
             } catch (error: RuntimeException) {
                 Log.w(TAG, "接收手势请求失败", error)
                 permitAuthority.reportUnknown(permit, "手势派发结果未知")
@@ -1399,6 +1439,41 @@ class InputAccessibilityService : AccessibilityService() {
         private fun scopeBundle(scope: InputBatch): Bundle = Bundle().apply {
             putString(KEY_CONNECTION_ID, scope.connectionId)
             putLong(KEY_BATCH_ID, scope.batchId)
+        }
+
+        private fun Bundle.putRealtimeActionEnvelope(envelope: RealtimeActionEnvelope) {
+            putLong(KEY_ACTION_CAPTURE_SESSION_ID, envelope.captureSessionId)
+            putLong(KEY_ACTION_CAPTURE_SEQUENCE, envelope.captureSequence)
+            putLong(KEY_ACTION_TASK_GATE_EPOCH, envelope.taskGateEpoch)
+            putString(KEY_ACTION_FEATURE_KEY, envelope.featureKey)
+            putLong(KEY_ACTION_CAPTURED_AT_MS, envelope.capturedAtElapsedMs)
+            putString(KEY_ACTION_BATCH_CONNECTION_ID, envelope.batch.connectionId)
+            putLong(KEY_ACTION_BATCH_ID, envelope.batch.batchId)
+        }
+
+        private fun Bundle?.realtimeActionEnvelopeOrNull(): RealtimeActionEnvelope? {
+            if (this == null ||
+                !containsKey(KEY_ACTION_CAPTURE_SESSION_ID) ||
+                !containsKey(KEY_ACTION_CAPTURE_SEQUENCE) ||
+                !containsKey(KEY_ACTION_TASK_GATE_EPOCH) ||
+                !containsKey(KEY_ACTION_FEATURE_KEY) ||
+                !containsKey(KEY_ACTION_CAPTURED_AT_MS) ||
+                !containsKey(KEY_ACTION_BATCH_CONNECTION_ID) ||
+                !containsKey(KEY_ACTION_BATCH_ID)
+            ) {
+                return null
+            }
+            val batchConnection = getString(KEY_ACTION_BATCH_CONNECTION_ID)?.takeIf { it.isNotBlank() }
+                ?: return null
+            val featureKey = getString(KEY_ACTION_FEATURE_KEY)?.takeIf { it.isNotBlank() } ?: return null
+            return RealtimeActionEnvelope(
+                captureSessionId = getLong(KEY_ACTION_CAPTURE_SESSION_ID),
+                captureSequence = getLong(KEY_ACTION_CAPTURE_SEQUENCE),
+                taskGateEpoch = getLong(KEY_ACTION_TASK_GATE_EPOCH),
+                featureKey = featureKey,
+                capturedAtElapsedMs = getLong(KEY_ACTION_CAPTURED_AT_MS),
+                batch = InputBatch(batchConnection, getLong(KEY_ACTION_BATCH_ID)),
+            )
         }
 
         private fun Bundle?.permitOrNull(): InputPermit? {

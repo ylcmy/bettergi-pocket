@@ -16,11 +16,17 @@ import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class CaptureLivenessInstrumentedTest {
+    @After
+    fun clearTestEvidence() {
+        InputAccessibilityService.disableDebugForegroundForTest()
+    }
+
     private fun connectAccessibility() {
         InputAccessibilityService.attach(InstrumentationRegistry.getInstrumentation().targetContext)
         val deadline = SystemClock.uptimeMillis() + 5000L

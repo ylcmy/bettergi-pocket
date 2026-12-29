@@ -51,6 +51,12 @@ internal class CaptureLivenessCoordinator(
     fun isLive(): Boolean = watchdog.isLiveForHold(nowElapsedMs())
 
     @Synchronized
+    fun allowsRealtimeAction(
+        envelope: RealtimeActionEnvelope,
+        nowElapsedMs: Long,
+    ): Boolean = watchdog.allowsRealtimeAction(envelope, nowElapsedMs)
+
+    @Synchronized
     fun reset() {
         cancelLocked()
         watchdog.reset()

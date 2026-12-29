@@ -134,4 +134,28 @@ class InputPermitAuthorityTest {
         )
         assertFalse(authority.dispatch(permit) { true }.reachedSystem)
     }
+
+    @Test
+    fun `failed final precondition rejects without reaching system or revoking permit`() {
+        val authority = InputPermitAuthority(newConnectionId = { "conn-1" })
+        authority.connect()
+        val permit = authority.open(InputTask.REALTIME, 12L).permit!!
+
+        var invoked = 0
+        val rejected = authority.dispatch(permit, precondition = { false }) {
+            invoked += 1
+            true
+        }
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, rejected.receipt)
+        assertFalse(rejected.reachedSystem)
+        assertEquals(0, invoked)
+        assertTrue("pre-dispatch guard rejection leaves permit usable for a later frame", authority.validate(permit))
+
+        val accepted = authority.dispatch(permit, precondition = { true }) {
+            invoked += 1
+            true
+        }
+        assertEquals(DispatchReceipt.ACCEPTED, accepted.receipt)
+        assertEquals(1, invoked)
+    }
 }

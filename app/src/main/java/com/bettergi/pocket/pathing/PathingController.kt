@@ -155,7 +155,7 @@ class PathingController(
         }
         val runtime = PathingRuntime(frames)
         this.runtime = runtime
-        TaskGate.exclusiveRunning = true
+        TaskGate.enterExclusive()
         job = Job.Readout
         onReadoutChanged(true)
         onStatus("正在加载地图…")
@@ -175,7 +175,7 @@ class PathingController(
                 log("定位中断：${e.message ?: e.javaClass.simpleName}")
                 onStatus("定位中断")
             } finally {
-                TaskGate.exclusiveRunning = false
+                TaskGate.exitExclusive()
                 onReadoutChanged(false)
                 onStatus("已停止")
                 synchronized(lock) {
@@ -195,7 +195,7 @@ class PathingController(
         try {
             thread.start()
         } catch (e: Exception) {
-            TaskGate.exclusiveRunning = false
+            TaskGate.exitExclusive()
             job = Job.None
             this.runtime = null
             worker = null
@@ -278,7 +278,7 @@ class PathingController(
         val boundPackage = prerequisites.packageName
         val runtime = PathingRuntime(frames, stopCheck = { routeStopReason(boundPackage) })
         this.runtime = runtime
-        TaskGate.exclusiveRunning = true
+        TaskGate.enterExclusive()
         job = Job.Route
         onRouteChanged(true)
         onStatus("正在释放触点…")
@@ -414,7 +414,7 @@ class PathingController(
                 }
                 activeSession = null
                 Navigation.release()
-                TaskGate.exclusiveRunning = false
+                TaskGate.exitExclusive()
                 job = Job.None
                 synchronized(lock) {
                     if (this.runtime === runtime) this.runtime = null
@@ -428,7 +428,7 @@ class PathingController(
         try {
             thread.start()
         } catch (e: Exception) {
-            TaskGate.exclusiveRunning = false
+            TaskGate.exitExclusive()
             job = Job.None
             this.runtime = null
             worker = null

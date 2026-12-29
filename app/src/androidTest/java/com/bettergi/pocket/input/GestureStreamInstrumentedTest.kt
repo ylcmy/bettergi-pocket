@@ -13,12 +13,18 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.*
+import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /** 需要已连接无障碍；真实经过系统输入派发，40 次点击必须全部送达测试界面。 */
 @RunWith(AndroidJUnit4::class)
 class GestureStreamInstrumentedTest {
+    @After
+    fun clearTestEvidence() {
+        InputAccessibilityService.disableDebugForegroundForTest()
+    }
+
     private lateinit var permit: InputPermit
 
     private fun connectAndConfirmIdle() {

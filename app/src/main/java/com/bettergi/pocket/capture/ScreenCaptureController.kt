@@ -416,10 +416,7 @@ class ScreenCaptureController private constructor(
             return false
         }
         imageReaderSlot.adopt(reader)
-        val started = timeline.start(width, height)
-        events += started
-        capturedVisible?.let { events += CaptureLivenessEvent.Visibility(started.session.sessionId, it) }
-        lastRecoverElapsedMs = 0L
+        events += timeline.start(width, height)
         val display = try {
             projection.createVirtualDisplay(
                 "BetterGIPocketShare",
@@ -625,7 +622,13 @@ class ScreenCaptureController private constructor(
 
     private fun enqueueEventsLocked(events: Collection<CaptureLivenessEvent>) {
         if (events.isEmpty()) return
-        eventQueue.addAll(events)
+        for (event in events) {
+            eventQueue.addLast(event)
+            // A replacement reader keeps the projection, so Android may not repeat its visibility callback.
+            if (event is CaptureLivenessEvent.SessionStarted) {
+                capturedVisible?.let { eventQueue.addLast(CaptureLivenessEvent.Visibility(event.session.sessionId, it)) }
+            }
+        }
     }
 
     private fun publishEvents() {

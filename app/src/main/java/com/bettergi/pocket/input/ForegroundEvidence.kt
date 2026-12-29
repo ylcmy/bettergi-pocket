@@ -186,8 +186,11 @@ class ForegroundEvidenceAuthority(
             bounds = current?.let { IntRect(0, 0, it.width, it.height) },
             visible = current?.visible == true && fresh,
         )
-        if (windowAssessment?.kind == AssessmentKind.GAME && !fresh) transition = null
-        lastProjectionCheck = now
+        if (fresh && current?.visible == true && current.width == display?.width && current.height == display.height) {
+            lastProjectionCheck = now
+        } else if (windowAssessment?.kind == AssessmentKind.GAME) {
+            transition = null
+        }
         return observeWindows(display, listOfNotNull(evidence), now)
     }
 
@@ -287,6 +290,10 @@ class ForegroundEvidenceAuthority(
     ): Boolean {
         if (connectionId == null || info.width <= 0 || info.height <= 0) return false
         if (info.startedElapsedMs < lastCaptureStartedAt) return false
+        if (capture != null) {
+            transition = null
+            observeWindows(lastDisplaySize, emptyList(), observedAtElapsedMs)
+        }
         lastCaptureStartedAt = info.startedElapsedMs
         capture = CaptureRecord(
             sessionId = info.sessionId,
@@ -323,6 +330,7 @@ class ForegroundEvidenceAuthority(
         if (capture?.sessionId != sessionId) return false
         capture = null
         transition = null
+        observeWindows(lastDisplaySize, emptyList(), observedAtElapsedMs)
         return true
     }
 

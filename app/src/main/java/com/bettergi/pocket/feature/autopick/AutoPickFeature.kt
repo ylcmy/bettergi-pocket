@@ -1,29 +1,32 @@
 package com.bettergi.pocket.feature.autopick
 
-import com.bettergi.pocket.input.ActionEmitter
 import com.bettergi.pocket.input.ClickAction
 import com.bettergi.pocket.settings.TriggerSettings
+import com.bettergi.pocket.trigger.FeatureDecision
 import com.bettergi.pocket.trigger.FeatureTick
 import com.bettergi.pocket.trigger.TriggerFeature
+import com.bettergi.pocket.trigger.TriggerPriority
 import com.bettergi.pocket.trigger.screenBottomCenter
 
-class AutoPickFeature : TriggerFeature {
-    override val key: String = "AutoPick"
+class AutoPickFeature internal constructor(
+    private val available: Boolean,
+) : TriggerFeature {
+    constructor() : this(AVAILABLE)
 
-    @Volatile
-    private var nextClickAtMs: Long = 0L
+    override val key: String = "AutoPick"
+    override val priority: Int = TriggerPriority.AUTO_PICK
 
     override fun isEnabled(settings: TriggerSettings): Boolean =
-        AVAILABLE && settings.screenShareEnabled && settings.autoPickEnabled
+        available && settings.screenShareEnabled && settings.autoPickEnabled
 
     override fun needsFrame(settings: TriggerSettings): Boolean = false
 
-    override fun onTick(tick: FeatureTick, settings: TriggerSettings, actions: ActionEmitter) {
-        val now = System.currentTimeMillis()
-        if (now < nextClickAtMs) return
+    override fun onTick(tick: FeatureTick, settings: TriggerSettings): FeatureDecision {
         val (x, y) = screenBottomCenter(tick.screenWidth, tick.screenHeight)
-        actions.emit(ClickAction(x, y))
-        nextClickAtMs = now + CLICK_INTERVAL_MS
+        return FeatureDecision.RequestAction(
+            action = ClickAction(x, y),
+            cooldownMs = CLICK_INTERVAL_MS,
+        )
     }
 
     companion object {

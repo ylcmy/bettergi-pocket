@@ -333,6 +333,8 @@ class ForegroundEvidenceTest {
         assertNull(authority.businessInputBlockReason(OFFICIAL))
 
         authority.onCaptureSessionStarted(CaptureSessionInfo(8L, 720, 1600, now))
+        assertEquals(ForegroundStatus.UNKNOWN, authority.snapshot().status)
+        authority.observeWindows(DISPLAY, listOf(gameWindow()))
         assertTrue(authority.businessInputBlockReason(OFFICIAL)!!.contains("尺寸"))
         authority.onCaptureSessionStopped(8L)
         assertNotNull(authority.businessInputBlockReason(OFFICIAL))
@@ -433,6 +435,25 @@ class ForegroundEvidenceTest {
         assertFalse(authority.completeUsageQuery(authority.beginUsageQuery()!!, veto))
         assertFalse(authority.completeUsageQuery(authority.beginUsageQuery()!!, UsageObservation(OFFICIAL, true, 1001)))
         assertEquals(ForegroundStatus.UNKNOWN, authority.snapshot().status)
+    }
+
+    @Test
+    fun `replacement capture cannot revive an expired or previous session game transition`() {
+        authority.connect("one")
+        authority.onCaptureSessionStarted(CaptureSessionInfo(7, 1080, 2400, now))
+        authority.windowChanged(OFFICIAL, fullScreen = true)
+        authority.captureVisibility(7, true)
+        authority.onCaptureFrame(CaptureFrameMetadata(7, 1, now, 1080, 2400))
+        assertEquals(ForegroundStatus.FOREGROUND, authority.observeProjection(DISPLAY, false).status)
+        authority.onCaptureSessionStopped(7)
+        assertEquals(ForegroundStatus.UNKNOWN, authority.snapshot().status)
+        authority.onCaptureSessionStarted(CaptureSessionInfo(8, 1080, 2400, now))
+        authority.captureVisibility(8, true)
+        authority.onCaptureFrame(CaptureFrameMetadata(8, 1, now, 1080, 2400))
+        assertEquals(ForegroundStatus.UNKNOWN, authority.observeProjection(DISPLAY, false).status)
+        authority.windowChanged(OFFICIAL, fullScreen = true)
+        authority.captureVisibility(7, false)
+        assertEquals(ForegroundStatus.FOREGROUND, authority.observeProjection(DISPLAY, false).status)
     }
 
     private companion object {

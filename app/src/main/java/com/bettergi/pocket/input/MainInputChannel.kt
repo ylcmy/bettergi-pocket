@@ -79,6 +79,12 @@ interface InputBridge {
     fun reportUnknown(permit: InputPermit, reason: String): Boolean
 
     fun dispatch(permit: InputPermit, gesture: InputGesture): DispatchReceipt
+
+    fun dispatch(
+        permit: InputPermit,
+        gesture: InputGesture,
+        envelope: RealtimeActionEnvelope?,
+    ): DispatchReceipt = dispatch(permit, gesture)
 }
 
 class InputSession internal constructor(
@@ -101,8 +107,15 @@ class InputSession internal constructor(
     }
 
     fun dispatch(gesture: InputGesture): CompletableFuture<DispatchReceipt> {
+        return dispatch(gesture, null)
+    }
+
+    fun dispatch(
+        gesture: InputGesture,
+        envelope: RealtimeActionEnvelope?,
+    ): CompletableFuture<DispatchReceipt> {
         if (!active) return CompletableFuture.completedFuture(DispatchReceipt.NOT_ACCEPTED)
-        return channel.dispatch(this, gesture)
+        return channel.dispatch(this, gesture, envelope)
     }
 
     fun cleanup(timeoutMs: Long = DEFAULT_CLEANUP_TIMEOUT_MS): CompletableFuture<Boolean> {
@@ -173,6 +186,7 @@ class MainInputChannel(
     private class DispatchRequest(
         val session: InputSession,
         val gesture: InputGesture,
+        val envelope: RealtimeActionEnvelope?,
         val result: CompletableFuture<DispatchReceipt>,
     )
 
@@ -231,6 +245,7 @@ class MainInputChannel(
     internal fun dispatch(
         session: InputSession,
         gesture: InputGesture,
+        envelope: RealtimeActionEnvelope? = null,
     ): CompletableFuture<DispatchReceipt> {
         val result = CompletableFuture<DispatchReceipt>()
         if (closed || !session.isActive()) {
@@ -241,7 +256,7 @@ class MainInputChannel(
             if (closed || !session.isActive() || active !== session || closing != null || opening) {
                 result.complete(DispatchReceipt.NOT_ACCEPTED)
             } else {
-                dispatchQueue.addLast(DispatchRequest(session, gesture, result))
+                dispatchQueue.addLast(DispatchRequest(session, gesture, envelope, result))
                 pumpDispatches()
             }
         }
@@ -478,7 +493,7 @@ class MainInputChannel(
             }
             inFlight = request
             submitRpc(
-                action = { bridge.dispatch(request.session.permit, request.gesture) },
+                action = { bridge.dispatch(request.session.permit, request.gesture, request.envelope) },
                 onFailure = { DispatchReceipt.UNKNOWN },
             ) { receipt ->
                 inFlight = null
