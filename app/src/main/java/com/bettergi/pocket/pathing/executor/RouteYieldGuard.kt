@@ -47,6 +47,8 @@ internal class RouteYieldGuard(
     fun guard(initial: CapturedBgrFrame): GuardedFrame {
         var current = initial
         var yielded = false
+        var closeAttempts = 0
+        var lastCloseTarget: Pair<Int, Int>? = null
         while (true) {
             val observation = observe(current.bgr)
             when (observation.scene) {
@@ -60,8 +62,13 @@ internal class RouteYieldGuard(
                     if (observation.bigMap || observation.closeTarget == null) {
                         throw RouteAbortException("当前为大地图或受保护界面，地图追踪已终止。")
                     }
-                    yielded = true
                     val close = observation.closeTarget
+                    if (close == lastCloseTarget || closeAttempts >= MAX_CLOSE_ATTEMPTS) {
+                        throw RouteAbortException("异常界面未关闭，地图追踪已终止。")
+                    }
+                    closeAttempts++
+                    lastCloseTarget = close
+                    yielded = true
                     log("检测到异常界面，已释放路线输入，点击关闭")
                     if (!input.reopenRouteActions()) {
                         throw RouteAbortException("无法恢复输入许可，地图追踪已终止。")
@@ -144,5 +151,9 @@ internal class RouteYieldGuard(
     private fun abortReopenedPermit(error: Throwable): Nothing {
         if (!input.revokeRouteActions()) throw TouchReleaseException()
         throw error
+    }
+
+    private companion object {
+        const val MAX_CLOSE_ATTEMPTS = 2
     }
 }

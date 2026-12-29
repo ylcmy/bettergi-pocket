@@ -187,7 +187,10 @@ class PathingPartyTest {
     @Test fun `route guard runs before each character input`() {
         val game = FakeGame()
         val party = game.party(PathingSettings())
-        party.setBeforeInput { game.events += "guard" }
+        party.setBeforeInput {
+            game.events += "guard"
+            false
+        }
         party.prepare(setOf(PathAction.HydroCollect))
         game.events.clear()
 
