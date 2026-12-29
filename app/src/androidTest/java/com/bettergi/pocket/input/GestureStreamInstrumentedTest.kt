@@ -33,6 +33,10 @@ class GestureStreamInstrumentedTest {
         }
         assertTrue("已连接时应能显式调用恢复入口", InputAccessibilityService.recoverInput())
         assertFalse(InputAccessibilityService.inputRecoveryState().required)
+        assertTrue(
+            "debug input probe needs synthetic foreground and capture frames",
+            InputAccessibilityService.enableDebugForegroundForTest(withCaptureFrames = true),
+        )
         val grant = InputAccessibilityService.openPermit(
             InputTask.PATHING,
             SystemClock.elapsedRealtimeNanos(),

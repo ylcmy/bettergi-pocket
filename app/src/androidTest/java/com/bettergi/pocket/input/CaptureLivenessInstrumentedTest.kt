@@ -1,6 +1,9 @@
 package com.bettergi.pocket.input
 
+import android.os.Build
 import android.os.SystemClock
+import android.util.DisplayMetrics
+import android.view.WindowManager
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -28,9 +31,24 @@ class CaptureLivenessInstrumentedTest {
         if (InputAccessibilityService.inputRecoveryState().required) {
             assertTrue("人工确认触控正常后才能恢复", InputAccessibilityService.recoverInput())
         }
+        assertTrue(
+            "capture liveness probe needs synthetic foreground window",
+            InputAccessibilityService.enableDebugForegroundForTest(withCaptureFrames = false),
+        )
     }
 
-    private fun startSession(width: Int = 1080, height: Int = 2400): CaptureSessionInfo {
+    private fun startSession(): CaptureSessionInfo {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val windowManager = context.getSystemService(WindowManager::class.java)
+        val (width, height) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.maximumWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(metrics)
+            metrics.widthPixels to metrics.heightPixels
+        }
         val info = CaptureSessionInfo(
             sessionId = nextSessionId.incrementAndGet(),
             width = width,

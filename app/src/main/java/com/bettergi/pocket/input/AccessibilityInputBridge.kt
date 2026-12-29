@@ -5,6 +5,10 @@ internal object AccessibilityInputBridge : InputBridge {
         return InputAccessibilityService.openPermit(task, batchId)
     }
 
+    override fun openPermit(task: InputTask, batchId: Long, boundPackage: String?): PermitGrant {
+        return InputAccessibilityService.openPermit(task, batchId, boundPackage)
+    }
+
     override fun revokePermit(permit: InputPermit): Boolean {
         return InputAccessibilityService.revokePermit(permit)
     }

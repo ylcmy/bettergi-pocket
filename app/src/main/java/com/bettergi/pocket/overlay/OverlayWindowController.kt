@@ -52,6 +52,9 @@ import com.bettergi.pocket.feature.autoskip.AutoSkipEvents
 import com.bettergi.pocket.genshin.GenshinLaunchResult
 import com.bettergi.pocket.genshin.GenshinLauncher
 import com.bettergi.pocket.input.AccessibilityServiceHealth
+import com.bettergi.pocket.input.ForegroundReason
+import com.bettergi.pocket.input.ForegroundState
+import com.bettergi.pocket.input.ForegroundStatus
 import com.bettergi.pocket.input.InputAccessibilityService
 import com.bettergi.pocket.input.InputRecoveryState
 import com.bettergi.pocket.settings.TriggerSettings
@@ -68,6 +71,8 @@ class OverlayWindowController(
     private val inputRecoveryState: () -> InputRecoveryState = { InputAccessibilityService.inputRecoveryState() },
     private val accessibilityHealth: () -> AccessibilityServiceHealth.State = { InputAccessibilityService.health(context) },
     private val recoverInput: () -> Boolean = { InputAccessibilityService.recoverInput() },
+    private val foregroundState: () -> ForegroundState = { InputAccessibilityService.foregroundState() },
+    private val usageAccessGranted: () -> Boolean = { InputAccessibilityService.hasUsageAccess(context) },
 ) : AutoSkipEvents {
     private var themedContext = OverlayUi.context(context)
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -144,6 +149,7 @@ class OverlayWindowController(
     private var logExpanded = true
     private var captureInterrupted = false
     enum class LogLevel { Info, Warning, Error }
+    private enum class WarningAction { None, Accessibility, InputRecovery, Capture, UsageAccess }
     private data class LogLine(val time: String, val message: String, val level: LogLevel)
 
     private var logHandleView: View? = null
@@ -168,6 +174,7 @@ class OverlayWindowController(
 
     private val idleFadeRunnable = Runnable { fadeBubble(IDLE_ALPHA) }
     private var a11yWarningReady = false
+    private var warningActionKind = WarningAction.None
     private val refreshA11ySoon = Runnable { refreshStatus() }
     private val refreshA11yLater = Runnable {
         a11yWarningReady = true
@@ -257,21 +264,27 @@ class OverlayWindowController(
         root.findViewById<View>(R.id.overlay_bilibili).setOnClickListener { openBilibiliSpace() }
         root.findViewById<View>(R.id.overlay_exit).setOnClickListener { exitAssistant() }
         root.findViewById<TextView>(R.id.overlay_warning_action).setOnClickListener {
-            if (inputRecoveryState().required) {
-                if (accessibilityHealth() != AccessibilityServiceHealth.State.CONNECTED) {
-                    InputAccessibilityService.ensureEnabled(
-                        themedContext,
-                        "请重新连接无障碍服务并确认触控正常",
-                    )
-                } else if (recoverInput()) {
-                    onInputRecovered?.invoke()
-                    refreshStatus()
+            when (warningActionKind) {
+                WarningAction.InputRecovery -> {
+                    if (accessibilityHealth() != AccessibilityServiceHealth.State.CONNECTED) {
+                        InputAccessibilityService.ensureEnabled(
+                            themedContext,
+                            "请重新连接无障碍服务并确认触控正常",
+                        )
+                    } else if (recoverInput()) {
+                        onInputRecovered?.invoke()
+                        refreshStatus()
+                    }
                 }
-                return@setOnClickListener
+                WarningAction.Accessibility -> InputAccessibilityService.ensureEnabled(themedContext)
+                WarningAction.Capture -> {
+                    captureInterrupted = false
+                    settingsRepository.setScreenShareEnabled(true)
+                }
+                WarningAction.UsageAccess ->
+                    InputAccessibilityService.openUsageAccessSettings(themedContext)
+                WarningAction.None -> Unit
             }
-            if (accessibilityHealth() != AccessibilityServiceHealth.State.CONNECTED)
-                InputAccessibilityService.ensureEnabled(themedContext)
-            else { captureInterrupted = false; settingsRepository.setScreenShareEnabled(true) }
         }
         switchEnabled?.contentDescription = "共享屏幕"
         switchEnabled?.setOnCheckedChangeListener { _, checked ->
@@ -826,9 +839,16 @@ class OverlayWindowController(
         val recoveryRequired = recovery.required
         val a11yDisconnected = a11yWarningReady && a11yHealth == AccessibilityServiceHealth.State.DISCONNECTED
         val a11yUnavailable = a11yWarningReady && a11yHealth != AccessibilityServiceHealth.State.CONNECTED
+        val foreground = if (a11yHealth == AccessibilityServiceHealth.State.CONNECTED) {
+            foregroundState()
+        } else {
+            null
+        }
+        val foregroundBlocked = foreground != null && foreground.status != ForegroundStatus.FOREGROUND
         val colorRes = when {
             recoveryRequired -> R.color.overlay_status_warn
             a11yDisconnected -> R.color.overlay_status_warn
+            enabled && foregroundBlocked -> R.color.overlay_status_warn
             talking -> R.color.overlay_status_on
             enabled -> R.color.overlay_status_on
             else -> R.color.overlay_status_off
@@ -843,6 +863,8 @@ class OverlayWindowController(
             a11yUnavailable -> "无障碍异常"
             routeRunning -> progress?.let { "路线 ${it.index}/${it.total}" } ?: "路线执行中"
             readoutRunning -> "坐标显示中"
+            enabled && foregroundBlocked ->
+                if (foreground!!.status == ForegroundStatus.BACKGROUND) "游戏在后台" else "前台未知"
             talking -> "对话中"
             enabled -> "共享中"
             else -> "未共享"
@@ -850,6 +872,7 @@ class OverlayWindowController(
         statusText?.setTextColor(ContextCompat.getColor(themedContext, when {
             recoveryRequired -> R.color.pocket_warning
             a11yUnavailable -> R.color.pocket_warning
+            enabled && foregroundBlocked -> R.color.pocket_warning
             routeRunning || readoutRunning -> R.color.pocket_primary
             talking || enabled -> R.color.pocket_success
             else -> R.color.pocket_text_secondary
@@ -859,6 +882,7 @@ class OverlayWindowController(
         val warningAction = rootView?.findViewById<TextView>(R.id.overlay_warning_action)
         when {
             recoveryRequired -> {
+                warningActionKind = WarningAction.InputRecovery
                 val reason = recovery.reason ?: "无法确认触点已松开"
                 warning?.visibility = View.VISIBLE
                 warningText?.text = if (a11yHealth == AccessibilityServiceHealth.State.CONNECTED) {
@@ -870,18 +894,41 @@ class OverlayWindowController(
                 warningAction?.visibility = View.VISIBLE
             }
             a11yUnavailable -> {
+                warningActionKind = WarningAction.Accessibility
                 warning?.visibility = View.VISIBLE
                 warningText?.text = "无障碍未连接"
                 warningAction?.text = "去开启"
                 warningAction?.visibility = View.VISIBLE
             }
             captureInterrupted -> {
+                warningActionKind = WarningAction.Capture
                 warning?.visibility = View.VISIBLE
                 warningText?.text = "屏幕共享被中断"
                 warningAction?.text = "去开启"
                 warningAction?.visibility = View.VISIBLE
             }
+            enabled && foregroundBlocked -> {
+                val state = foreground!!
+                val canGuideUsage = state.status == ForegroundStatus.UNKNOWN &&
+                    state.reasonCode == ForegroundReason.PACKAGE_EVIDENCE_MISSING &&
+                    !usageAccessGranted()
+                warning?.visibility = View.VISIBLE
+                warningText?.text = if (canGuideUsage) {
+                    "自动输入已暂停：${state.reason}。可开启使用情况访问作为辅助判断"
+                } else {
+                    "自动输入已暂停：${state.reason}"
+                }
+                if (canGuideUsage) {
+                    warningActionKind = WarningAction.UsageAccess
+                    warningAction?.text = "可选授权"
+                    warningAction?.visibility = View.VISIBLE
+                } else {
+                    warningActionKind = WarningAction.None
+                    warningAction?.visibility = View.GONE
+                }
+            }
             else -> {
+                warningActionKind = WarningAction.None
                 warning?.visibility = View.GONE
                 warningAction?.visibility = View.GONE
             }

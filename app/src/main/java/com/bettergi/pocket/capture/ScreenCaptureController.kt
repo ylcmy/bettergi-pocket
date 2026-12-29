@@ -81,6 +81,7 @@ class ScreenCaptureController private constructor(
     private val imageReaderSlot = CaptureReaderSlot<ImageReader> { it.close() }
     private var closed = false
     private var callback: MediaProjection.Callback? = null
+    private var capturedVisible: Boolean? = null
     private var projectionGeneration = 0L
     private var densityDpi: Int = DisplayMetrics.DENSITY_DEVICE_STABLE
     private var rgbaScratch = ByteArray(0)
@@ -124,11 +125,22 @@ class ScreenCaptureController private constructor(
                 null
             }
             if (projection != null) {
+                capturedVisible = null
                 mediaProjection = projection
                 val generation = ++projectionGeneration
                 val callback = object : MediaProjection.Callback() {
                     override fun onStop() {
                         handleProjectionStoppedExternally(generation, projection)
+                    }
+
+                    override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                        synchronized(lock) {
+                            if (generation != projectionGeneration || mediaProjection !== projection) return
+                            capturedVisible = isVisible
+                            val session = timeline.currentSession() ?: return
+                            enqueueEventsLocked(listOf(CaptureLivenessEvent.Visibility(session.sessionId, isVisible)))
+                        }
+                        publishEvents()
                     }
 
                     override fun onCapturedContentResize(width: Int, height: Int) {
@@ -404,7 +416,9 @@ class ScreenCaptureController private constructor(
             return false
         }
         imageReaderSlot.adopt(reader)
-        events += timeline.start(width, height)
+        val started = timeline.start(width, height)
+        events += started
+        capturedVisible?.let { events += CaptureLivenessEvent.Visibility(started.session.sessionId, it) }
         lastRecoverElapsedMs = 0L
         val display = try {
             projection.createVirtualDisplay(

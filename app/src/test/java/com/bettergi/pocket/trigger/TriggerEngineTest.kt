@@ -97,6 +97,7 @@ class TriggerEngineTest {
         var enforceActivePermit = false
         var activePermit: InputPermit? = null
         var serviceConnection = "conn-1"
+        var openRejection: String? = null
         private var connectionGeneration = 1
 
         fun reconnectService() {
@@ -107,6 +108,7 @@ class TriggerEngineTest {
 
         override fun openPermit(task: InputTask, batchId: Long): PermitGrant {
             events += "open:$task:$batchId"
+            if (openRejection != null) return PermitGrant(reason = openRejection)
             return PermitGrant(InputPermit(serviceConnection, batchId, task).also { activePermit = it })
         }
         override fun revokePermit(permit: InputPermit): Boolean {
@@ -376,6 +378,33 @@ class TriggerEngineTest {
             scheduler.runNext()
             assertEquals(2, actions.actions.size)
             assertTrue(bridge.events.contains("open:REALTIME:41"))
+        } finally {
+            engine.release()
+            channel.close()
+        }
+    }
+
+    @Test
+    fun `realtime submits no click when foreground permit is unavailable`() {
+        val bridge = RecordingBridge().apply { openRejection = "原神不在前台" }
+        val channel = MainInputChannel(bridge = bridge, batchIds = { 45L })
+        val settings = FakeSettings(enabledSettings())
+        val actions = RecordingActions()
+        val scheduler = FakeScheduler()
+        val engine = TriggerEngine(
+            settingsSource = settings,
+            captureSource = FakeCapture(),
+            features = listOf(DemoFeature()),
+            actionController = actions,
+            inputChannel = channel,
+            scheduler = scheduler,
+        )
+        try {
+            engine.start()
+            scheduler.runNext()
+            assertTrue("recognition result must not be submitted without a permit", actions.actions.isEmpty())
+            assertTrue(bridge.events.none { it.startsWith("dispatch:") })
+            assertTrue(bridge.events.single() == "open:REALTIME:45")
         } finally {
             engine.release()
             channel.close()

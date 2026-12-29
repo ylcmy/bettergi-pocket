@@ -18,9 +18,13 @@ class DeviceAutomationReceiver : BroadcastReceiver() {
         val connected = InputAccessibilityService.isConnected()
         when (intent.action) {
             ACTION_STATUS -> {
+                val foreground = InputAccessibilityService.foregroundState()
                 setResult(
                     if (connected) 0 else 1,
-                    "connected=$connected;genshinForeground=${InputAccessibilityService.isGenshinInForeground()}",
+                    "connected=$connected;genshinForeground=${InputAccessibilityService.isGenshinInForeground()}" +
+                        ";foreground=${foreground.status};foregroundReason=${foreground.reason}" +
+                        ";foregroundObservedAt=${foreground.observedAtElapsedMs}" +
+                        ";connectionId=${foreground.connectionId.orEmpty()}",
                     null,
                 )
                 return

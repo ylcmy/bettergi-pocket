@@ -52,13 +52,54 @@ class RouteTouchPermitTest {
         }
     }
 
+    @Test
+    fun `route yield reopen preserves the bound client package`() {
+        val bridge = RecordingBridge()
+        var nextBatch = 21L
+        val channel = MainInputChannel(bridge = bridge, batchIds = { nextBatch++ })
+        try {
+            val first = channel.open(InputTask.PATHING, "com.miHoYo.Yuanshen")!!
+            val firstTouch = AccessibilityTouchClient(first)
+            lateinit var rotating: RotatingTouchClient
+            rotating = RotatingTouchClient(reopen = {
+                channel.open(InputTask.PATHING, "com.miHoYo.Yuanshen")
+                    ?.let(::AccessibilityTouchClient)
+            })
+            rotating.replace(firstTouch)
+            assertTrue(rotating.revokePermitAndRelease())
+            assertTrue(rotating.reopenPermit())
+            assertTrue(rotating.tap(3, 4, 50))
+
+            assertEquals(
+                listOf("com.miHoYo.Yuanshen", "com.miHoYo.Yuanshen"),
+                bridge.openedPackages,
+            )
+        } finally {
+            channel.close()
+        }
+    }
+
     private class RecordingBridge : InputBridge {
         val events = CopyOnWriteArrayList<String>()
+        val openedPackages = CopyOnWriteArrayList<String?>()
         private var active: InputPermit? = null
 
         override fun openPermit(task: InputTask, batchId: Long): PermitGrant {
+            openedPackages += null
             events += "open:$batchId"
             return PermitGrant(InputPermit("conn", batchId, task).also { active = it })
+        }
+
+        override fun openPermit(
+            task: InputTask,
+            batchId: Long,
+            boundPackage: String?,
+        ): PermitGrant {
+            openedPackages += boundPackage
+            events += "open:$batchId"
+            return PermitGrant(
+                InputPermit("conn", batchId, task, boundPackage.orEmpty()).also { active = it },
+            )
         }
 
         override fun revokePermit(permit: InputPermit): Boolean {

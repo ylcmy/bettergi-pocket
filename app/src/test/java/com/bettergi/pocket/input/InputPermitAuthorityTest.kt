@@ -100,4 +100,38 @@ class InputPermitAuthorityTest {
         assertTrue(authority.allowsCleanup(permit.connectionId))
         assertFalse(authority.open(InputTask.PATHING, 9L).permit != null)
     }
+
+    @Test
+    fun `permit binds one exact package and every validation rechecks that binding`() {
+        var packageAllowed = true
+        val authority = InputPermitAuthority(
+            newConnectionId = { "conn-1" },
+            permitAllowed = { permit ->
+                packageAllowed && permit.packageName == "com.miHoYo.Yuanshen"
+            },
+        )
+        authority.connect()
+
+        val permit = authority.open(
+            InputTask.PATHING,
+            21L,
+            packageName = "com.miHoYo.Yuanshen",
+        ).permit
+        assertNotNull(permit)
+        assertEquals("com.miHoYo.Yuanshen", permit!!.packageName)
+        assertTrue(authority.validate(permit))
+        assertFalse(
+            "changing the package in the permit must invalidate it",
+            authority.validate(permit.copy(packageName = "com.miHoYo.GenshinImpact")),
+        )
+
+        packageAllowed = false
+        assertFalse(authority.validate(permit))
+        assertFalse(authority.open(InputTask.REALTIME, 22L, "com.miHoYo.GenshinImpact").permit != null)
+        assertFalse(
+            "reopening the same batch must recheck the package gate",
+            authority.open(InputTask.PATHING, 21L, "com.miHoYo.Yuanshen").permit != null,
+        )
+        assertFalse(authority.dispatch(permit) { true }.reachedSystem)
+    }
 }

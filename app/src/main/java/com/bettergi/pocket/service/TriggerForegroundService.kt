@@ -214,6 +214,9 @@ class TriggerForegroundService : Service() {
             },
             onProgress = { overlayController.updateProgress(it) },
             requestRecovery = { BuildConfig.DEBUG && debugRecoveryRequested.compareAndSet(true, false) },
+            foregroundState = { InputAccessibilityService.foregroundState() },
+            usageAccessGranted = { InputAccessibilityService.hasUsageAccess(applicationContext) },
+            inputReadiness = { packageName -> InputAccessibilityService.inputReadiness(packageName).reason },
         )
         pathingWindow = PathingWindow(
             base = this,
@@ -232,6 +235,8 @@ class TriggerForegroundService : Service() {
                         InputAccessibilityService.ensureEnabled(this, "请重新连接无障碍服务并确认触控正常")
                     }
                 }
+                PathingPreflight.Action.UsageAccess ->
+                    InputAccessibilityService.openUsageAccessSettings(this)
                 null -> Unit
             } },
             isRouteRunning = { pathingController.isRouteRunning() },

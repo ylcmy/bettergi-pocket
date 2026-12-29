@@ -289,6 +289,72 @@ class MainInputChannelTest {
         }
     }
 
+    @Test
+    fun `route batch package is sent to bridge preserved and mismatch rejected`() {
+        val bridge = object : InputBridge {
+            val opens = ArrayList<String?>()
+            var returnedPackage = "com.miHoYo.Yuanshen"
+            var revokes = 0
+
+            override fun openPermit(task: InputTask, batchId: Long): PermitGrant =
+                error("bound open must use package-aware bridge method")
+
+            override fun openPermit(task: InputTask, batchId: Long, boundPackage: String?): PermitGrant {
+                opens += boundPackage
+                return PermitGrant(
+                    InputPermit("conn", batchId, task, returnedPackage),
+                )
+            }
+
+            override fun revokePermit(permit: InputPermit): Boolean {
+                revokes += 1
+                return true
+            }
+
+            override fun releaseBatch(scope: InputBatch, timeoutMs: Long): Boolean = true
+
+            override fun reportUnknown(permit: InputPermit, reason: String): Boolean = true
+
+            override fun dispatch(permit: InputPermit, gesture: InputGesture): DispatchReceipt =
+                DispatchReceipt.ACCEPTED
+        }
+        val channel = MainInputChannel(bridge = bridge, batchIds = { 301L })
+        try {
+            val session = channel.open(InputTask.PATHING, "com.miHoYo.Yuanshen")
+            assertNotNull(session)
+            assertEquals("com.miHoYo.Yuanshen", session!!.permit.packageName)
+            assertEquals(listOf("com.miHoYo.Yuanshen"), bridge.opens)
+        } finally {
+            channel.close()
+        }
+
+        val mismatchBridge = object : InputBridge {
+            var revokes = 0
+            override fun openPermit(task: InputTask, batchId: Long): PermitGrant =
+                error("package-aware open expected")
+            override fun openPermit(task: InputTask, batchId: Long, boundPackage: String?): PermitGrant =
+                PermitGrant(InputPermit("conn", batchId, task, "com.miHoYo.GenshinImpact"))
+            override fun revokePermit(permit: InputPermit): Boolean {
+                revokes += 1
+                return true
+            }
+            override fun releaseBatch(scope: InputBatch, timeoutMs: Long): Boolean = true
+            override fun reportUnknown(permit: InputPermit, reason: String): Boolean = true
+            override fun dispatch(permit: InputPermit, gesture: InputGesture): DispatchReceipt =
+                DispatchReceipt.ACCEPTED
+        }
+        val rejectedChannel = MainInputChannel(bridge = mismatchBridge, batchIds = { 302L })
+        try {
+            assertNull(
+                "server grant for a different client must be rejected",
+                rejectedChannel.open(InputTask.PATHING, "com.miHoYo.Yuanshen"),
+            )
+            waitUntil { mismatchBridge.revokes == 1 }
+        } finally {
+            rejectedChannel.close()
+        }
+    }
+
     private fun waitUntil(condition: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
         while (!condition()) {
