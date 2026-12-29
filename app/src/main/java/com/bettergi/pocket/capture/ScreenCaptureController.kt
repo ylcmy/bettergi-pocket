@@ -11,7 +11,6 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
-import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
@@ -31,13 +30,45 @@ private data class DisplaySpec(
     val densityDpi: Int,
 )
 
-class ScreenCaptureController(
+class ScreenCaptureController private constructor(
     private val context: Context,
-    private val livenessSink: CaptureLivenessSink = CaptureLivenessSink.NONE,
-    private val elapsedRealtimeMs: () -> Long = { SystemClock.elapsedRealtime() },
-    private val newSessionId: () -> Long = defaultSessionIds(),
-    private val onStoppedExternally: () -> Unit = {},
+    private val livenessSink: CaptureLivenessSink,
+    private val elapsedRealtimeMs: () -> Long,
+    private val newSessionId: () -> Long,
+    private val onStoppedExternally: () -> Unit,
+    private val frameWorker: CaptureFrameWorker,
 ) {
+    constructor(
+        context: Context,
+        livenessSink: CaptureLivenessSink = CaptureLivenessSink.NONE,
+        elapsedRealtimeMs: () -> Long = { SystemClock.elapsedRealtime() },
+        newSessionId: () -> Long = defaultSessionIds(),
+        onStoppedExternally: () -> Unit = {},
+    ) : this(
+        context,
+        livenessSink,
+        elapsedRealtimeMs,
+        newSessionId,
+        onStoppedExternally,
+        CaptureFrameWorker(),
+    )
+
+    internal constructor(
+        context: Context,
+        frameWorker: CaptureFrameWorker,
+        livenessSink: CaptureLivenessSink = CaptureLivenessSink.NONE,
+        elapsedRealtimeMs: () -> Long = { SystemClock.elapsedRealtime() },
+        newSessionId: () -> Long = defaultSessionIds(),
+        onStoppedExternally: () -> Unit = {},
+    ) : this(
+        context,
+        livenessSink,
+        elapsedRealtimeMs,
+        newSessionId,
+        onStoppedExternally,
+        frameWorker,
+    )
+
     private val lock = Any()
     private val eventDispatchLock = Any()
     private val eventQueue = ArrayDeque<CaptureLivenessEvent>()
@@ -47,8 +78,8 @@ class ScreenCaptureController(
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
-    private var imageReader: ImageReader? = null
-    private var frameHandler: Handler? = null
+    private val imageReaderSlot = CaptureReaderSlot<ImageReader> { it.close() }
+    private var closed = false
     private var callback: MediaProjection.Callback? = null
     private var projectionGeneration = 0L
     private var densityDpi: Int = DisplayMetrics.DENSITY_DEVICE_STABLE
@@ -67,12 +98,12 @@ class ScreenCaptureController(
     fun isRunning(): Boolean = synchronized(lock) {
         mediaProjection != null &&
             virtualDisplay != null &&
-            imageReader != null &&
+            imageReaderSlot.current != null &&
             timeline.currentSession() != null
     }
 
     fun capturedSize(): Pair<Int, Int>? = synchronized(lock) {
-        val reader = imageReader ?: return null
+        val reader = imageReaderSlot.current ?: return null
         if (reader.width <= 0 || reader.height <= 0) return null
         reader.width to reader.height
     }
@@ -81,6 +112,7 @@ class ScreenCaptureController(
 
     fun start(resultCode: Int, data: Intent) {
         synchronized(lock) {
+            if (closed) return
             val events = ArrayList<CaptureLivenessEvent>()
             stopCurrentLocked(CaptureStopReason.STOPPED, events)
 
@@ -129,11 +161,24 @@ class ScreenCaptureController(
 
     fun stop() {
         synchronized(lock) {
+            if (closed) return
             val events = ArrayList<CaptureLivenessEvent>()
             stopCurrentLocked(CaptureStopReason.STOPPED, events)
             enqueueEventsLocked(events)
         }
         publishEvents()
+    }
+
+    fun close() {
+        synchronized(lock) {
+            if (closed) return
+            closed = true
+            val events = ArrayList<CaptureLivenessEvent>()
+            stopCurrentLocked(CaptureStopReason.STOPPED, events)
+            enqueueEventsLocked(events)
+        }
+        publishEvents()
+        frameWorker.close()
     }
 
     /**
@@ -234,9 +279,10 @@ class ScreenCaptureController(
         var renewed = false
         var stopped = false
         synchronized(lock) {
-            if (mediaProjection == null || virtualDisplay == null || imageReader == null) return false
+            if (closed) return false
+            if (mediaProjection == null || virtualDisplay == null || imageReaderSlot.current == null) return false
             val events = ArrayList<CaptureLivenessEvent>()
-            val reader = imageReader ?: return false
+            val reader = imageReaderSlot.current ?: return false
             val width = reader.width
             val height = reader.height
             if (width <= 0 || height <= 0) return false
@@ -260,7 +306,7 @@ class ScreenCaptureController(
         var stored = false
         try {
             synchronized(lock) {
-                if (reader !== imageReader || mediaProjection == null) return
+                if (closed || reader !== imageReaderSlot.current || mediaProjection == null) return
                 val event = timeline.acceptSourceFrame(
                     sourceTimestampNanos = image.timestamp,
                     width = image.width,
@@ -321,7 +367,7 @@ class ScreenCaptureController(
         synchronized(lock) {
             if (generation != projectionGeneration || mediaProjection !== projection) return
             if (width <= 0 || height <= 0) return
-            val current = imageReader ?: return
+            val current = imageReaderSlot.current ?: return
             if (current.width == width && current.height == height) return
 
             val events = ArrayList<CaptureLivenessEvent>()
@@ -357,7 +403,7 @@ class ScreenCaptureController(
             Log.w(TAG, "无法创建屏幕采集 ImageReader", error)
             return false
         }
-        imageReader = reader
+        imageReaderSlot.adopt(reader)
         events += timeline.start(width, height)
         lastRecoverElapsedMs = 0L
         val display = try {
@@ -385,11 +431,7 @@ class ScreenCaptureController(
     }
 
     private fun newImageReaderLocked(width: Int, height: Int): ImageReader {
-        val handler = frameHandler ?: Handler(
-            HandlerThread("BetterGI-CaptureFrames").apply {
-                start()
-            }.looper,
-        ).also { frameHandler = it }
+        val handler = frameWorker.handler()
         return ImageReader.newInstance(
             width,
             height,
@@ -403,7 +445,8 @@ class ScreenCaptureController(
     private fun recoverStalledReader() {
         var stoppedUnexpectedly = false
         synchronized(lock) {
-            val current = imageReader ?: return
+            if (closed) return
+            val current = imageReaderSlot.current ?: return
             if (virtualDisplay == null) return
             val session = timeline.currentSession() ?: return
             val now = elapsedRealtimeMs()
@@ -413,7 +456,7 @@ class ScreenCaptureController(
                 return
             }
             if (lastRecoverElapsedMs > 0L && now - lastRecoverElapsedMs < RECOVER_COOLDOWN_MS) {
-                frameHandler?.postDelayed(
+                frameWorker.handlerOrNull()?.postDelayed(
                     recoveryRunnable,
                     (RECOVER_COOLDOWN_MS - (now - lastRecoverElapsedMs)).coerceAtLeast(1L),
                 )
@@ -451,39 +494,38 @@ class ScreenCaptureController(
         resize: Boolean,
         events: MutableList<CaptureLivenessEvent>,
     ): Boolean {
-        val current = imageReader ?: return false
         val display = virtualDisplay ?: return false
-        if (width <= 0 || height <= 0) return false
-
-        timeline.stop(reason)?.let(events::add)
-        closePendingImageLocked()
-        clearCacheLocked()
-        calibrationElapsedMs = 0L
-        GameUiCalibration.clear()
-        return try {
-            val replacement = newImageReaderLocked(width, height)
-            imageReader = replacement
-            events += timeline.start(width, height)
-            display.setSurface(replacement.surface)
-            if (resize) display.resize(width, height, densityDpi)
-            scheduleRecoveryLocked()
-            try {
-                current.close()
-            } catch (_: Throwable) {
-            }
-            true
-        } catch (error: Throwable) {
-            Log.w(TAG, "重建屏幕采集 ImageReader 失败", error)
+        val replacementEvents = imageReaderSlot.replace(
+            timeline = timeline,
+            width = width,
+            height = height,
+            reason = reason,
+            create = { newImageReaderLocked(width, height) },
+            install = { replacement ->
+                display.setSurface(replacement.surface)
+                if (resize) display.resize(width, height, densityDpi)
+            },
+        )
+        return if (replacementEvents == null) {
+            Log.w(TAG, "替换屏幕采集 ImageReader 失败")
             stopCurrentLocked(CaptureStopReason.FAILED, events)
             false
+        } else {
+            events += replacementEvents
+            closePendingImageLocked()
+            clearCacheLocked()
+            calibrationElapsedMs = 0L
+            GameUiCalibration.clear()
+            scheduleRecoveryLocked()
+            true
         }
     }
 
     private fun scheduleRecoveryLocked() {
-        val handler = frameHandler ?: return
+        val handler = frameWorker.handlerOrNull() ?: return
         handler.removeCallbacks(recoveryRunnable)
         val session = timeline.currentSession() ?: return
-        if (virtualDisplay == null || imageReader == null) return
+        if (virtualDisplay == null || imageReaderSlot.current == null) return
         val lastActivity = timeline.currentFrame()?.arrivalElapsedMs ?: session.startedElapsedMs
         val due = lastActivity + RECOVER_AFTER_MS - elapsedRealtimeMs()
         handler.postDelayed(recoveryRunnable, due.coerceAtLeast(0L))
@@ -515,19 +557,14 @@ class ScreenCaptureController(
         reason: CaptureStopReason,
         events: MutableList<CaptureLivenessEvent>,
     ) {
-        frameHandler?.removeCallbacks(recoveryRunnable)
+        frameWorker.removeCallbacks(recoveryRunnable)
         try {
             virtualDisplay?.release()
         } catch (_: Throwable) {
         } finally {
             virtualDisplay = null
         }
-        try {
-            imageReader?.close()
-        } catch (_: Throwable) {
-        } finally {
-            imageReader = null
-        }
+        imageReaderSlot.closeCurrent()
         closePendingImageLocked()
         clearCacheLocked()
         lastRecoverElapsedMs = 0L

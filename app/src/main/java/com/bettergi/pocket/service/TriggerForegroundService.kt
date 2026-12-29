@@ -120,7 +120,7 @@ class TriggerForegroundService : Service() {
         super.onCreate()
         settingsRepository = TriggerSettingsRepository(applicationContext)
         captureLivenessSink = AccessibilityCaptureLivenessSink(
-            deliver = InputAccessibilityService::sendCaptureLivenessEvent,
+            deliver = InputAccessibilityService::deliverCaptureLivenessEvent,
             onBridgeLost = { mainHandler.post { handleInputUnavailable("输入桥接失联") } },
         )
         captureController = ScreenCaptureController(
@@ -369,7 +369,7 @@ class TriggerForegroundService : Service() {
         }
         if (::pathingWindow.isInitialized) pathingWindow.release()
         engine.release()
-        captureController.stop()
+        captureController.close()
         overlayController.hide()
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
