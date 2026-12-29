@@ -21,10 +21,24 @@ class AccessibilityAutomationController internal constructor(
     override fun execute(
         session: InputSession?,
         action: AutomationAction,
+    ): CompletableFuture<DispatchReceipt> = executeInternal(session, action, null, null)
+
+    override fun execute(
+        session: InputSession?,
+        action: AutomationAction,
+        envelope: RealtimeActionEnvelope,
+        guard: (RealtimeActionEnvelope) -> Boolean,
+    ): CompletableFuture<DispatchReceipt> = executeInternal(session, action, envelope, guard)
+
+    private fun executeInternal(
+        session: InputSession?,
+        action: AutomationAction,
+        envelope: RealtimeActionEnvelope?,
+        guard: ((RealtimeActionEnvelope) -> Boolean)?,
     ): CompletableFuture<DispatchReceipt> {
         val result = CompletableFuture<DispatchReceipt>()
         when (action) {
-            is ClickAction -> executeClick(session, action, result)
+            is ClickAction -> executeClick(session, action, envelope, guard, result)
         }
         return result
     }
@@ -32,6 +46,8 @@ class AccessibilityAutomationController internal constructor(
     private fun executeClick(
         session: InputSession?,
         action: ClickAction,
+        envelope: RealtimeActionEnvelope?,
+        guard: ((RealtimeActionEnvelope) -> Boolean)?,
         result: CompletableFuture<DispatchReceipt>,
     ) {
         if (session == null || !session.isActive()) {
@@ -40,6 +56,10 @@ class AccessibilityAutomationController internal constructor(
         }
         schedule(0L) {
             if (!session.isActive()) {
+                result.complete(DispatchReceipt.NOT_ACCEPTED)
+                return@schedule
+            }
+            if (!allows(envelope, guard)) {
                 result.complete(DispatchReceipt.NOT_ACCEPTED)
                 return@schedule
             }
@@ -60,7 +80,15 @@ class AccessibilityAutomationController internal constructor(
                 result.complete(DispatchReceipt.NOT_ACCEPTED)
                 return@schedule
             }
-            val dispatched = session.dispatch(InputGesture.Tap(action.x, action.y, action.durationMs))
+            if (!allows(envelope, guard)) {
+                restore()
+                result.complete(DispatchReceipt.NOT_ACCEPTED)
+                return@schedule
+            }
+            val dispatched = session.dispatch(
+                InputGesture.Tap(action.x, action.y, action.durationMs),
+                envelope,
+            )
             dispatched.whenComplete { receipt, error ->
                 val finalReceipt = if (error != null || receipt == null) {
                     DispatchReceipt.UNKNOWN
@@ -82,6 +110,18 @@ class AccessibilityAutomationController internal constructor(
     private companion object {
         const val TAG = "BetterGI.Input"
         const val RESTORE_TOUCH_DELAY_MS = 40L
+
+        fun allows(
+            envelope: RealtimeActionEnvelope?,
+            guard: ((RealtimeActionEnvelope) -> Boolean)?,
+        ): Boolean {
+            if (envelope == null || guard == null) return true
+            return try {
+                guard(envelope)
+            } catch (_: RuntimeException) {
+                false
+            }
+        }
 
         fun mainScheduler(): (Long, () -> Unit) -> Unit {
             val handler = Handler(Looper.getMainLooper())

@@ -39,6 +39,7 @@ class GestureComposer internal constructor(
     internal val safety: TouchSafetyState,
     internal val permits: InputPermitAuthority,
     private val captureHoldGate: CaptureHoldGate? = null,
+    private val realtimeActionGuard: ((RealtimeActionEnvelope) -> Boolean)? = null,
 ) {
     internal constructor(
         handler: Handler,
@@ -52,7 +53,8 @@ class GestureComposer internal constructor(
         safety: TouchSafetyState,
         permits: InputPermitAuthority,
         captureHoldGate: CaptureHoldGate? = null,
-    ) : this(handler, service::dispatchGesture, safety, permits, captureHoldGate)
+        realtimeActionGuard: ((RealtimeActionEnvelope) -> Boolean)? = null,
+    ) : this(handler, service::dispatchGesture, safety, permits, captureHoldGate, realtimeActionGuard)
 
     internal constructor(
         handler: Handler,
@@ -96,6 +98,7 @@ class GestureComposer internal constructor(
 
     private class AuthorizedRequest(
         val permit: InputPermit,
+        val envelope: RealtimeActionEnvelope?,
         val operation: () -> Boolean,
     ) {
         val done = CountDownLatch(1)
@@ -215,7 +218,15 @@ class GestureComposer internal constructor(
     }
 
     fun tap(permit: InputPermit, x: Int, y: Int, durationMs: Long): DispatchReceipt =
-        submitAuthorized(permit) { tap(x, y, durationMs) }
+        tap(permit, x, y, durationMs, null)
+
+    fun tap(
+        permit: InputPermit,
+        x: Int,
+        y: Int,
+        durationMs: Long,
+        envelope: RealtimeActionEnvelope?,
+    ): DispatchReceipt = submitAuthorized(permit, envelope) { tap(x, y, durationMs) }
 
     fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean = runSync {
         if (closed || releasing || releaseFailed || safety.snapshot().manualRecoveryRequired) return@runSync false
@@ -505,10 +516,11 @@ class GestureComposer internal constructor(
 
     private fun submitAuthorized(
         permit: InputPermit,
+        envelope: RealtimeActionEnvelope? = null,
         operation: () -> Boolean,
     ): DispatchReceipt {
         if (closed || !permits.validate(permit)) return DispatchReceipt.NOT_ACCEPTED
-        val request = AuthorizedRequest(permit, operation)
+        val request = AuthorizedRequest(permit, envelope, operation)
         if (Looper.myLooper() == handler.looper) {
             if (dispatching || releasing) return DispatchReceipt.NOT_ACCEPTED
             return runAuthorizedOnMain(request).also { drainAuthorized() }
@@ -546,6 +558,11 @@ class GestureComposer internal constructor(
         if (closed || releasing || releaseFailed || safety.snapshot().manualRecoveryRequired ||
             !permits.validate(request.permit)
         ) {
+            request.complete(DispatchReceipt.NOT_ACCEPTED)
+            return request.result
+        }
+        val envelope = request.envelope
+        if (envelope != null && !realtimeActionAllowed(envelope, request.permit)) {
             request.complete(DispatchReceipt.NOT_ACCEPTED)
             return request.result
         }
@@ -632,7 +649,13 @@ class GestureComposer internal constructor(
     ): DispatchAttempt {
         val authorized = activeAuthorized
         if (authorized != null) {
-            val attempt = permits.dispatch(authorized.permit) {
+            val envelope = authorized.envelope
+            val attempt = permits.dispatch(
+                authorized.permit,
+                precondition = {
+                    envelope == null || realtimeActionAllowed(envelope, authorized.permit)
+                },
+            ) {
                 try {
                     dispatchGesture(gesture, callback, handler)
                 } catch (error: RuntimeException) {
@@ -655,6 +678,18 @@ class GestureComposer internal constructor(
         } catch (error: RuntimeException) {
             Log.w("BetterGI.Gesture", "手势派发异常", error)
             DispatchAttempt(DispatchReceipt.NOT_ACCEPTED, reachedSystem = true)
+        }
+    }
+
+    private fun realtimeActionAllowed(
+        envelope: RealtimeActionEnvelope,
+        permit: InputPermit,
+    ): Boolean {
+        if (envelope.batch != permit.batch) return false
+        return try {
+            realtimeActionGuard?.invoke(envelope) ?: true
+        } catch (_: RuntimeException) {
+            false
         }
     }
 
