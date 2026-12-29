@@ -37,7 +37,7 @@
 
 `a11y-tap` 经 Debug 专用广播入口调用应用的 `InputAccessibilityService.click` → 无障碍桥接 → `GestureComposer`，可验证应用自身的手势。入口只存在于 `src/debug`，受系统 `android.permission.DUMP` 保护；Release 包不包含。命令检查 `gestureAccepted=true`，不成功时返回失败。提交成功仍须结合截图确认实际效果。坐标必须避开悬浮面板，入口直接测试手势层，不负责自动对话的识别或悬浮窗穿透逻辑。
 
-每次覆盖安装会结束旧的屏幕共享会话，需要重新开启共享。`genshinForeground=null` 表示目前不能可靠确认前台应用，不等于无障碍断开；前台状态与 `dumpsys activity` 不一致时单独记录为功能问题，不据此声称前台检测通过。
+每次覆盖安装会结束旧的屏幕共享会话，需要重新开启共享。`genshinForeground=null` 表示目前不能可靠确认前台应用，不等于无障碍断开；`status` 同时返回 `foreground` 三态、原因、观测时间和连接标识。前台状态与 `dumpsys activity` 不一致时单独记录为功能问题，不据此声称前台检测通过。
 
 ADB 的 tap/swipe 用于操作设备和配置测试现场。功能验证必须实际开启应用内对应开关，确认应用自身的无障碍手势生效；ADB 点按成功不等于应用无障碍通过。验证时保存操作前后截图和日志，并检查 `status` 中的无障碍绑定、前台服务和屏幕共享会话。不要把安装成功当成功能测试通过。
 

@@ -81,6 +81,7 @@ class ScreenCaptureController private constructor(
     private val imageReaderSlot = CaptureReaderSlot<ImageReader> { it.close() }
     private var closed = false
     private var callback: MediaProjection.Callback? = null
+    private var capturedVisible: Boolean? = null
     private var projectionGeneration = 0L
     private var densityDpi: Int = DisplayMetrics.DENSITY_DEVICE_STABLE
     private var rgbaScratch = ByteArray(0)
@@ -124,11 +125,22 @@ class ScreenCaptureController private constructor(
                 null
             }
             if (projection != null) {
+                capturedVisible = null
                 mediaProjection = projection
                 val generation = ++projectionGeneration
                 val callback = object : MediaProjection.Callback() {
                     override fun onStop() {
                         handleProjectionStoppedExternally(generation, projection)
+                    }
+
+                    override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                        synchronized(lock) {
+                            if (generation != projectionGeneration || mediaProjection !== projection) return
+                            capturedVisible = isVisible
+                            val session = timeline.currentSession() ?: return
+                            enqueueEventsLocked(listOf(CaptureLivenessEvent.Visibility(session.sessionId, isVisible)))
+                        }
+                        publishEvents()
                     }
 
                     override fun onCapturedContentResize(width: Int, height: Int) {
@@ -405,7 +417,6 @@ class ScreenCaptureController private constructor(
         }
         imageReaderSlot.adopt(reader)
         events += timeline.start(width, height)
-        lastRecoverElapsedMs = 0L
         val display = try {
             projection.createVirtualDisplay(
                 "BetterGIPocketShare",
@@ -611,7 +622,13 @@ class ScreenCaptureController private constructor(
 
     private fun enqueueEventsLocked(events: Collection<CaptureLivenessEvent>) {
         if (events.isEmpty()) return
-        eventQueue.addAll(events)
+        for (event in events) {
+            eventQueue.addLast(event)
+            // A replacement reader keeps the projection, so Android may not repeat its visibility callback.
+            if (event is CaptureLivenessEvent.SessionStarted) {
+                capturedVisible?.let { eventQueue.addLast(CaptureLivenessEvent.Visibility(event.session.sessionId, it)) }
+            }
+        }
     }
 
     private fun publishEvents() {

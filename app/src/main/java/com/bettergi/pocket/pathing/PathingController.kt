@@ -1,7 +1,12 @@
 package com.bettergi.pocket.pathing
 
 import android.os.Build
+import com.bettergi.pocket.genshin.GenshinPackages
+import com.bettergi.pocket.input.ForegroundReason
+import com.bettergi.pocket.input.ForegroundState
+import com.bettergi.pocket.input.ForegroundStatus
 import com.bettergi.pocket.input.InputAccessibilityService
+import com.bettergi.pocket.input.InputRecoveryState
 import com.bettergi.pocket.input.InputSession
 import com.bettergi.pocket.input.InputTask
 import com.bettergi.pocket.input.MainInputChannel
@@ -53,6 +58,14 @@ class PathingController(
     private val partyAssets: android.content.res.AssetManager? = null,
     private val onProgress: (PathingProgress) -> Unit = {},
     private val requestRecovery: () -> Boolean = { false },
+    private val foregroundState: (() -> ForegroundState)? = null,
+    private val usageAccessGranted: () -> Boolean = { false },
+    private val inputReadiness: (String?) -> String? = { null },
+    private val accessibilityConnected: () -> Boolean = { InputAccessibilityService.isConnected() },
+    private val inputRecoveryState: () -> InputRecoveryState = {
+        InputAccessibilityService.inputRecoveryState()
+    },
+    private val sdkInt: () -> Int = { Build.VERSION.SDK_INT },
 ) {
     private val lock = Any()
     private var runtime: PathingRuntime? = null
@@ -198,14 +211,15 @@ class PathingController(
         val result: PathingPreflight,
         val layout: PathingLayout? = null,
         val size: Pair<Int, Int>? = null,
+        val packageName: String? = null,
     )
 
     private fun checkRoutePrerequisites(): RoutePrerequisites {
         fun refused(reason: String, action: PathingPreflight.Action? = null) =
             RoutePrerequisites(PathingPreflight(reason, action))
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return refused("地图追踪需要 Android 8.0 以上")
-        if (!InputAccessibilityService.isConnected()) return refused("无障碍未连接", PathingPreflight.Action.Accessibility)
-        val recovery = InputAccessibilityService.inputRecoveryState()
+        if (sdkInt() < Build.VERSION_CODES.O) return refused("地图追踪需要 Android 8.0 以上")
+        if (!accessibilityConnected()) return refused("无障碍未连接", PathingPreflight.Action.Accessibility)
+        val recovery = inputRecoveryState()
         if (recovery.required) {
             return refused(
                 "触点释放未确认：${recovery.reason ?: "需要人工恢复"}",
@@ -213,13 +227,46 @@ class PathingController(
             )
         }
         val size = captureSize() ?: return refused(LocationReadoutChecks.NEED_CAPTURE, PathingPreflight.Action.ScreenShare)
-        if (genshinInForeground() == false) return refused(LocationReadoutChecks.GENSHIN_BACKGROUND)
+        val foreground = foregroundState?.invoke()
+        val boundPackage: String?
+        if (foreground != null) {
+            if (foreground.status != ForegroundStatus.FOREGROUND || foreground.packageName == null) {
+                val action = if (
+                    foreground.status == ForegroundStatus.UNKNOWN &&
+                    foreground.reasonCode == ForegroundReason.PACKAGE_EVIDENCE_MISSING &&
+                    !usageAccessGranted()
+                ) {
+                    PathingPreflight.Action.UsageAccess
+                } else {
+                    null
+                }
+                return refused("无法确认游戏前台：${foreground.reason}", action)
+            }
+            if (!GenshinPackages.isSupportedGamePackage(foreground.packageName)) {
+                return refused("不支持的客户端：${foreground.packageName}")
+            }
+            boundPackage = foreground.packageName
+        } else {
+            boundPackage = when (genshinInForeground()) {
+                true -> null
+                false -> return refused(LocationReadoutChecks.GENSHIN_BACKGROUND)
+                null -> return refused("无法确认原神在前台，不能开始地图追踪")
+            }
+        }
+        inputReadiness(boundPackage)?.let { reason ->
+            val action = if (reason.contains("采集") || reason.contains("画面")) {
+                PathingPreflight.Action.ScreenShare
+            } else {
+                null
+            }
+            return refused(reason, action)
+        }
         val layout = try { loadLayout() } catch (e: Exception) {
             return refused("无法读取标定数据：${e.message ?: e.javaClass.simpleName}")
         }
         val missing = missingCalibration(layout)
         if (missing.isNotEmpty()) return refused("还没标定：${missing.joinToString("、")}")
-        return RoutePrerequisites(PathingPreflight(), layout, size)
+        return RoutePrerequisites(PathingPreflight(), layout, size, boundPackage)
     }
 
     private fun startRouteLocked() {
@@ -228,7 +275,8 @@ class PathingController(
         if (!check.ready) { log(check.reason!!); onStatus(check.reason); return }
         val size = prerequisites.size!!
         val layout = prerequisites.layout!!
-        val runtime = PathingRuntime(frames, stopCheck = { routeStopReason() })
+        val boundPackage = prerequisites.packageName
+        val runtime = PathingRuntime(frames, stopCheck = { routeStopReason(boundPackage) })
         this.runtime = runtime
         TaskGate.enterExclusive()
         job = Job.Route
@@ -240,7 +288,7 @@ class PathingController(
             var runTouch: TouchClient? = touch
             val rotated = RotatingTouchClient(reopen = reopen@{
                 if (runtime.cancelled) return@reopen null
-                val nextSession = inputChannel.open(InputTask.PATHING) ?: return@reopen null
+                val nextSession = inputChannel.open(InputTask.PATHING, boundPackage) ?: return@reopen null
                 if (!nextSession.isActive()) {
                     nextSession.cancel()
                     return@reopen null
@@ -261,7 +309,7 @@ class PathingController(
                 nextTouch
             })
             try {
-                val opened = inputChannel.open(InputTask.PATHING)
+                val opened = inputChannel.open(InputTask.PATHING, boundPackage)
                 session = opened
                 if (opened == null) {
                     outcome = "无法取得输入许可"
@@ -390,11 +438,28 @@ class PathingController(
     }
 
     /** 设计第 6 节的停止来源：屏幕共享停止、无障碍断开、原神离开前台。 */
-    private fun routeStopReason(): String? = when {
+    private fun routeStopReason(boundPackage: String? = null): String? {
+        val foreground = foregroundState?.invoke()
+        val foregroundStop = if (foreground != null) {
+            when {
+                foreground.status != ForegroundStatus.FOREGROUND -> foreground.reason
+                boundPackage != null && foreground.packageName != boundPackage ->
+                    "绑定的客户端已不在前台：$boundPackage"
+                else -> null
+            }
+        } else {
+            when (genshinInForeground()) {
+                false -> LocationReadoutChecks.GENSHIN_BACKGROUND
+                null -> "无法确认原神在前台"
+                true -> null
+            }
+        }
+        return when {
         !frames.isCapturing() -> "屏幕共享已停止"
-        !InputAccessibilityService.isConnected() -> "无障碍已断开"
-        genshinInForeground() == false -> LocationReadoutChecks.GENSHIN_BACKGROUND
+        !accessibilityConnected() -> "无障碍已断开"
+        foregroundStop != null -> foregroundStop
         else -> null
+        }
     }
 
     private fun missingCalibration(layout: PathingLayout): List<String> {

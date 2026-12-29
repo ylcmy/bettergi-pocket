@@ -1,6 +1,10 @@
 package com.bettergi.pocket.input
 
 import android.accessibilityservice.AccessibilityService
+import android.app.AppOpsManager
+import android.app.KeyguardManager
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -11,6 +15,7 @@ import android.os.DeadObjectException
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.RemoteException
 import android.os.SystemClock
 import android.provider.Settings
@@ -18,19 +23,49 @@ import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
 import android.util.Log
+import android.util.DisplayMetrics
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
+import com.bettergi.pocket.BuildConfig
 import com.bettergi.pocket.capture.CaptureFrameMetadata
 import com.bettergi.pocket.capture.CaptureLivenessEvent
 import com.bettergi.pocket.capture.CaptureSessionInfo
 import com.bettergi.pocket.genshin.GenshinPackages
+import com.bettergi.pocket.recognition.IntRect
+import com.bettergi.pocket.recognition.IntSize
 import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class InputRecoveryState(val required: Boolean, val reason: String?)
+data class InputReadiness(val ready: Boolean, val reason: String? = null)
 
 class InputAccessibilityService : AccessibilityService() {
     private var composer: GestureComposer? = null
     private var connectionId: String? = null
+    private var usageExecutor: ExecutorService? = null
+    private val usageInFlight = AtomicBoolean(false)
+    private var lastUsageQueryAt = 0L
+    private var connectedAtUptime = 0L
+    @Volatile
+    private var debugForegroundPackage: String? = null
+    @Volatile
+    private var debugCaptureFrames = false
+    private var debugCaptureSessionId = 0L
+    private var debugSessionCounter = 0L
+    private var debugCaptureSequence = 0L
+    private var debugCaptureSize: IntSize? = null
+    private var lastPublishedForeground: ForegroundState? = null
+    private val foregroundPoll = object : Runnable {
+        override fun run() {
+            if (instance !== this@InputAccessibilityService) return
+            refreshForegroundNow()
+            maybeStartUsageQuery()
+            captureHandler.postDelayed(this, FOREGROUND_POLL_MS)
+        }
+    }
     private val captureHandler = Handler(Looper.getMainLooper())
     private val captureScheduler = object : CaptureDeadlineScheduler {
         override fun post(delayMs: Long, task: () -> Unit): CaptureScheduledTask {
@@ -63,6 +98,11 @@ class InputAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         captureLiveness.reset()
         connectionId = permitAuthority.connect()
+        foregroundEvidence.connect(connectionId!!)
+        connectedAtUptime = SystemClock.uptimeMillis()
+        usageInFlight.set(false)
+        lastUsageQueryAt = 0L
+        lastPublishedForeground = null
         composer = GestureComposer(
             this,
             Handler(Looper.getMainLooper()),
@@ -75,7 +115,15 @@ class InputAccessibilityService : AccessibilityService() {
         )
         touchSafety.onChange = { notifyStateChanged() }
         instance = this
+        usageExecutor?.shutdownNow()
+        usageExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "BetterGI-UsageStats").apply { isDaemon = true }
+        }
         Log.i(TAG, "accessibility service connected")
+        refreshForegroundNow(notify = false)
+        captureHandler.removeCallbacks(foregroundPoll)
+        captureHandler.postDelayed(foregroundPoll, FOREGROUND_POLL_MS)
+        maybeStartUsageQuery(force = true)
         notifyStateChanged(reconnected = true)
     }
 
@@ -90,13 +138,23 @@ class InputAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-        val pkg = event.packageName?.toString() ?: return
-        if (pkg == packageName || pkg in TRANSIENT_PACKAGES) return
-        lastAppPackage = pkg
+        if (event == null) return
+        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            event.eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        ) return
+        val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() }
+        if (instance !== this || event.eventTime < connectedAtUptime) return
+        if (pkg == packageName && !event.isFullScreen && event.className == "android.widget.FrameLayout") return
+        val fullScreen = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            event.isFullScreen && SystemClock.uptimeMillis() - event.eventTime in 0L..500L
+        foregroundEvidence.windowChanged(pkg, fullScreen)
+        refreshForegroundNow()
+        if (pkg != null && pkg != packageName) maybeStartUsageQuery(force = true)
     }
 
     override fun onInterrupt() {
+        foregroundEvidence.windowChanged(null, false)
+        foregroundEvidence.observeWindows(null, emptyList())
         permitAuthority.revokeActive()
         composer?.releaseAll()
         requestMainStop("无障碍输入被中断")
@@ -104,14 +162,19 @@ class InputAccessibilityService : AccessibilityService() {
 
     private fun clearInstance() {
         if (instance === this) {
+            captureHandler.removeCallbacks(foregroundPoll)
             captureLiveness.reset()
             connectionId?.let(permitAuthority::disconnect)
+            connectionId?.let(foregroundEvidence::disconnect)
             composer?.onConnectionLost()
             touchSafety.onChange = null
+            usageExecutor?.shutdownNow()
+            usageExecutor = null
+            usageInFlight.set(false)
             composer = null
             instance = null
             connectionId = null
-            lastAppPackage = null
+            lastPublishedForeground = null
             notifyStateChanged()
         }
     }
@@ -135,6 +198,7 @@ class InputAccessibilityService : AccessibilityService() {
 
     private fun onCaptureSessionStarted(info: CaptureSessionInfo) {
         if (!captureLiveness.onSessionStarted(info)) return
+        foregroundEvidence.onCaptureSessionStarted(info, SystemClock.elapsedRealtime())
         permitAuthority.revokeActive()
         captureHandler.post {
             if (instance !== this) return@post
@@ -143,17 +207,264 @@ class InputAccessibilityService : AccessibilityService() {
     }
 
     private fun onCaptureFrame(metadata: CaptureFrameMetadata) {
-        captureLiveness.onFrame(metadata)
+        if (!captureLiveness.onFrame(metadata)) return
+        foregroundEvidence.onCaptureFrame(metadata, SystemClock.elapsedRealtime())
+        enforceActivePermit()
     }
 
     private fun onCaptureSessionStopped(sessionId: Long) {
         if (!captureLiveness.onSessionStopped(sessionId)) return
+        foregroundEvidence.onCaptureSessionStopped(sessionId, SystemClock.elapsedRealtime())
         permitAuthority.revokeActive()
         captureHandler.post {
             if (instance !== this) return@post
             composer?.releaseAll()
         }
     }
+
+    private fun onCaptureVisibility(sessionId: Long, visible: Boolean) {
+        foregroundEvidence.captureVisibility(sessionId, visible)
+        enforceActivePermit()
+        captureHandler.post { if (instance === this) refreshForegroundNow() }
+    }
+
+    private fun refreshForegroundNow(notify: Boolean = true) {
+        val now = SystemClock.elapsedRealtime()
+        val displaySize = currentDisplaySize()
+        val debugPackage = debugForegroundPackage
+        if (debugPackage != null && BuildConfig.DEBUG) {
+            if (debugCaptureFrames && displaySize != null) {
+                if (debugCaptureSessionId == 0L || debugCaptureSize != displaySize) {
+                    if (debugCaptureSessionId > 0L) {
+                        onCaptureSessionStopped(DEBUG_CAPTURE_SESSION_BASE + debugCaptureSessionId)
+                    }
+                    debugCaptureSessionId = ++debugSessionCounter
+                    debugCaptureSequence = 0L
+                    debugCaptureSize = displaySize
+                    onCaptureSessionStarted(
+                        CaptureSessionInfo(
+                            sessionId = DEBUG_CAPTURE_SESSION_BASE + debugCaptureSessionId,
+                            width = displaySize.width,
+                            height = displaySize.height,
+                            startedElapsedMs = now,
+                        ),
+                    )
+                }
+            }
+            val bounds = displaySize?.let { IntRect(0, 0, it.width, it.height) }
+            val state = foregroundEvidence.observeWindows(
+                displaySize = displaySize,
+                windows = listOf(
+                    WindowEvidence(
+                        packageName = debugPackage,
+                        kind = WindowKind.APPLICATION,
+                        bounds = bounds,
+                        visible = true,
+                        active = true,
+                        focused = true,
+                    ),
+                ),
+                observedAtElapsedMs = now,
+            )
+            if (debugCaptureFrames && displaySize != null) {
+                debugCaptureSequence += 1L
+                onCaptureFrame(
+                    CaptureFrameMetadata(
+                        sessionId = DEBUG_CAPTURE_SESSION_BASE + debugCaptureSessionId,
+                        sequence = debugCaptureSequence,
+                        arrivalElapsedMs = now,
+                        width = displaySize.width,
+                        height = displaySize.height,
+                    ),
+                )
+            }
+            publishAndEnforce(state, notify)
+            return
+        }
+
+        val locked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false ||
+            getSystemService(android.os.PowerManager::class.java)?.isInteractive != true
+        publishAndEnforce(foregroundEvidence.observeProjection(displaySize, locked), notify)
+    }
+
+    private fun publishAndEnforce(state: ForegroundState, notify: Boolean) {
+        enforceActivePermit()
+        val previous = lastPublishedForeground
+        lastPublishedForeground = state
+        if (!notify) return
+        if (previous == null ||
+            previous.status != state.status ||
+            previous.reasonCode != state.reasonCode ||
+            previous.packageName != state.packageName ||
+            previous.connectionId != state.connectionId
+        ) {
+            notifyStateChanged()
+        }
+    }
+
+    private fun enforceActivePermit() {
+        val active = permitAuthority.activePermit() ?: return
+        val reason = foregroundEvidence.businessInputBlockReason(
+            active.packageName,
+            SystemClock.elapsedRealtime(),
+        ) ?: return
+        if (permitAuthority.revoke(active)) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                composer?.releaseAll()
+            } else {
+                captureHandler.post {
+                    if (instance === this) composer?.releaseAll()
+                }
+            }
+            requestMainStop(reason)
+        }
+    }
+
+    private fun currentDisplaySize(): IntSize? {
+        return try {
+            val windowManager = getSystemService(WindowManager::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = windowManager.maximumWindowMetrics.bounds
+                if (bounds.width() > 0 && bounds.height() > 0) {
+                    IntSize(bounds.width(), bounds.height())
+                } else {
+                    null
+                }
+            } else {
+                val metrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay.getRealMetrics(metrics)
+                if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                    IntSize(metrics.widthPixels, metrics.heightPixels)
+                } else {
+                    null
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun maybeStartUsageQuery(force: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (BuildConfig.DEBUG && debugForegroundPackage != null) return
+        if (lastUsageQueryAt > 0L && now - lastUsageQueryAt < USAGE_QUERY_MIN_INTERVAL_MS) return
+        if (!force && now - lastUsageQueryAt < USAGE_QUERY_INTERVAL_MS) return
+        val app = applicationContext
+        if (!hasUsageAccess(app)) return
+        if (!usageInFlight.compareAndSet(false, true)) return
+        val ticket = foregroundEvidence.beginUsageQuery(now)
+        if (ticket == null) {
+            usageInFlight.set(false)
+            return
+        }
+        lastUsageQueryAt = now
+        val executor = usageExecutor
+        if (executor == null) {
+            usageInFlight.set(false)
+            return
+        }
+        executor.execute {
+            val outcome = try {
+                queryUsageObservation(app, System.currentTimeMillis())
+            } catch (_: Throwable) {
+                UsageQueryOutcome(success = false, observation = null)
+            }
+            captureHandler.post {
+                if (instance !== this) return@post
+                usageInFlight.set(false)
+                if (debugForegroundPackage == null && outcome.success &&
+                    foregroundEvidence.completeUsageQuery(ticket, outcome.observation)
+                ) {
+                    publishAndEnforce(foregroundEvidence.snapshot(), notify = true)
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun queryUsageObservation(
+        context: Context,
+        endWallMs: Long,
+    ): UsageQueryOutcome {
+        val endElapsedMs = SystemClock.elapsedRealtime()
+        val manager = context.getSystemService(UsageStatsManager::class.java)
+            ?: return UsageQueryOutcome(false, null)
+        val events = try {
+            manager.queryEvents(endWallMs - USAGE_QUERY_WINDOW_MS, endWallMs)
+        } catch (_: Throwable) {
+            return UsageQueryOutcome(false, null)
+        } ?: return UsageQueryOutcome(false, null)
+        val event = UsageEvents.Event()
+        var packageName: String? = null
+        var foreground: Boolean? = null
+        var eventWallMs = 0L
+        while (events.hasNextEvent()) {
+            events.getNextEvent(event)
+            val pkg = event.packageName?.takeIf { it.isNotBlank() } ?: continue
+            when (event.eventType) {
+                UsageEvents.Event.MOVE_TO_FOREGROUND -> {
+                    eventWallMs = event.timeStamp
+                    packageName = pkg
+                    foreground = true
+                }
+                UsageEvents.Event.MOVE_TO_BACKGROUND -> {
+                    eventWallMs = event.timeStamp
+                    packageName = pkg
+                    foreground = false
+                }
+            }
+        }
+        val observation = if (packageName != null && foreground != null) {
+            UsageObservation(packageName, foreground, endElapsedMs - (endWallMs - eventWallMs))
+        } else {
+            null
+        }
+        return UsageQueryOutcome(success = true, observation = observation)
+    }
+
+    private fun enableDebugEvidence(packageName: String, withCaptureFrames: Boolean): Boolean {
+        if (!BuildConfig.DEBUG || !GenshinPackages.isSupportedGamePackage(packageName)) return false
+        if (debugCaptureSessionId > 0L) {
+            onCaptureSessionStopped(DEBUG_CAPTURE_SESSION_BASE + debugCaptureSessionId)
+        }
+        debugForegroundPackage = packageName
+        debugCaptureFrames = withCaptureFrames
+        debugCaptureSessionId = 0L
+        debugCaptureSequence = 0L
+        debugCaptureSize = null
+        refreshForegroundNow(notify = false)
+        return foregroundEvidence.snapshot().status == ForegroundStatus.FOREGROUND
+    }
+
+    private fun disableDebugEvidence(): Boolean {
+        if (!BuildConfig.DEBUG) return false
+        if (debugCaptureSessionId > 0L) {
+            onCaptureSessionStopped(DEBUG_CAPTURE_SESSION_BASE + debugCaptureSessionId)
+        }
+        debugForegroundPackage = null
+        debugCaptureFrames = false
+        debugCaptureSessionId = 0L
+        debugCaptureSequence = 0L
+        debugCaptureSize = null
+        refreshForegroundNow(notify = false)
+        return foregroundEvidence.snapshot().status != ForegroundStatus.FOREGROUND
+    }
+
+    internal fun inputReadinessLocal(boundPackage: String?): InputReadiness {
+        if (permitAuthority.currentConnectionId() == null) {
+            return InputReadiness(false, "无障碍未连接")
+        }
+        val activeComposer = composer ?: return InputReadiness(false, "无障碍未连接")
+        val blocker = currentInputBlockReason(boundPackage, SystemClock.elapsedRealtime())
+            ?: if (activeComposer.canStartNewBatch()) null else "触点尚未释放"
+        return InputReadiness(blocker == null, blocker)
+    }
+
+    private data class UsageQueryOutcome(
+        val success: Boolean,
+        val observation: UsageObservation?,
+    )
 
     companion object {
         private const val TAG = "BetterGI.Input"
@@ -187,15 +498,27 @@ class InputAccessibilityService : AccessibilityService() {
         private const val METHOD_PERMIT_UNKNOWN = "permit.unknown"
         private const val METHOD_RELEASE_UNCERTAIN = "release.uncertain"
         private const val METHOD_CAPTURE_SESSION = "capture.session"
+        private const val METHOD_CAPTURE_VISIBILITY = "capture.visibility"
+        private const val KEY_VISIBLE = "visible"
         private const val METHOD_CAPTURE_FRAME = "capture.frame"
         private const val METHOD_CAPTURE_STOPPED = "capture.stopped"
+        private const val METHOD_INPUT_READINESS = "input.readiness"
+        private const val METHOD_DEBUG_FOREGROUND = "debug.foreground"
+        private const val METHOD_DEBUG_FOREGROUND_RESET = "debug.foreground.reset"
         private const val KEY_CONNECTED = "connected"
         private const val KEY_CONNECTION_ID = "connection_id"
         private const val KEY_BATCH_ID = "batch_id"
         private const val KEY_TASK = "task"
+        private const val KEY_PACKAGE = "package_name"
         private const val KEY_RECEIPT = "receipt"
         private const val KEY_REASON = "reason"
-        private const val KEY_LAST_PACKAGE = "last_package"
+        private const val KEY_FOREGROUND_STATE = "foreground_state"
+        private const val KEY_FOREGROUND_REASON_CODE = "foreground_reason_code"
+        private const val KEY_FOREGROUND_REASON = "foreground_reason"
+        private const val KEY_FOREGROUND_OBSERVED_MS = "foreground_observed_ms"
+        private const val KEY_FOREGROUND_PACKAGE = "foreground_package"
+        private const val KEY_READY = "ready"
+        private const val KEY_DEBUG_CAPTURE = "debug_capture"
         private const val KEY_RECOVERY_REQUIRED = "recovery_required"
         private const val KEY_RECOVERY_REASON = "recovery_reason"
         private const val KEY_X = "x"
@@ -211,6 +534,9 @@ class InputAccessibilityService : AccessibilityService() {
         private const val KEY_CAPTURE_ARRIVAL_MS = "capture_arrival_ms"
         private const val KEY_CAPTURE_STOPPED_MS = "capture_stopped_ms"
         private const val KEY_CAPTURE_REASON = "capture_reason"
+        private const val KEY_CAPTURE_RUNNING = "capture_running"
+        private const val KEY_CAPTURE_LAST_SEQUENCE = "capture_last_sequence"
+        private const val KEY_CAPTURE_LAST_ARRIVAL_MS = "capture_last_arrival_ms"
         private const val KEY_WIDTH = "width"
         private const val KEY_HEIGHT = "height"
         private const val KEY_ACTION_GRANT = "action_grant"
@@ -225,33 +551,35 @@ class InputAccessibilityService : AccessibilityService() {
         private const val KEY_ACTION_BATCH_ID = "action_batch_id"
         private const val BIND_GRACE_MS = 2000L
         private const val BIND_POLL_MS = 250L
+        private const val FOREGROUND_POLL_MS = 250L
+        private const val USAGE_QUERY_INTERVAL_MS = 1000L
+        private const val USAGE_QUERY_MIN_INTERVAL_MS = 200L
+        private const val USAGE_QUERY_WINDOW_MS = 2000L
+        private const val DEBUG_CAPTURE_SESSION_BASE = 9_000_000_000L
 
         @Volatile
         private var instance: InputAccessibilityService? = null
 
         internal val touchSafety = TouchSafetyState()
 
+        internal val foregroundEvidence = ForegroundEvidenceAuthority(
+            selfPackage = BuildConfig.APPLICATION_ID,
+            nowElapsedMs = { SystemClock.elapsedRealtime() },
+        )
+
         internal val permitAuthority = InputPermitAuthority(
             inputAllowed = {
-                val snapshot = touchSafety.snapshot()
-                !snapshot.manualRecoveryRequired && snapshot.releaseConfirmed
+                currentInputBlockReason(null, SystemClock.elapsedRealtime()) == null
             },
             onUnknown = { reason ->
                 touchSafety.forceRecovery(reason)
             },
+            permitAllowed = { permit ->
+                GenshinPackages.isSupportedGamePackage(permit.packageName) &&
+                    currentInputBlockReason(permit.packageName, SystemClock.elapsedRealtime()) == null
+            },
         )
 
-        @Volatile
-        private var lastAppPackage: String? = null
-
-        @Volatile
-        private var usageCacheAt = 0L
-
-        @Volatile
-        private var usageCachePackage: String? = null
-
-        private const val USAGE_CACHE_MS = 1000L
-        private const val USAGE_LOOKBACK_MS = 6 * 60 * 60 * 1000L
         private const val SAFETY_STATE_FILE = "input_touch_safety.state"
 
         @Volatile
@@ -259,14 +587,6 @@ class InputAccessibilityService : AccessibilityService() {
 
         private val recoverHandler = Handler(Looper.getMainLooper())
         private var recoverCheck: Runnable? = null
-
-        private val TRANSIENT_PACKAGES = setOf(
-            "android",
-            "com.android.systemui",
-            "com.android.settings",
-            "com.android.permissioncontroller",
-            "com.google.android.permissioncontroller",
-        )
 
         fun attach(context: Context) {
             val app = context.applicationContext
@@ -304,44 +624,117 @@ class InputAccessibilityService : AccessibilityService() {
             return remoteStatus()?.getBoolean(KEY_CONNECTED, false) == true
         }
 
-        /** `true`/`false` 表示原神是否在前台；无障碍未连接或尚未观察到窗口时为 `null`。 */
-        fun isGenshinInForeground(): Boolean? {
-            if (!isConnected()) return null
-            usageForegroundPackage()?.let { pkg ->
-                val playing = GenshinPackages.isGenshinPackage(pkg)
-                if (!playing) Log.i("BetterGI.Pathing", "foreground package=$pkg")
-                return playing
+        fun foregroundState(): ForegroundState {
+            instance?.let { return foregroundEvidence.snapshot() }
+            val status = remoteStatus() ?: return ForegroundState(
+                status = ForegroundStatus.UNKNOWN,
+                reasonCode = ForegroundReason.NOT_CONNECTED,
+                reason = "无障碍桥接不可用",
+                observedAtElapsedMs = SystemClock.elapsedRealtime(),
+            )
+            val statusName = status.getString(KEY_FOREGROUND_STATE)
+            val reasonName = status.getString(KEY_FOREGROUND_REASON_CODE)
+            val parsedStatus = try {
+                ForegroundStatus.valueOf(statusName.orEmpty())
+            } catch (_: IllegalArgumentException) {
+                ForegroundStatus.UNKNOWN
             }
-            // 游戏窗口经常没有无障碍事件。没有使用情况记录时不要用过期包名把原神判成后台。
-            return null
+            val parsedReason = try {
+                ForegroundReason.valueOf(reasonName.orEmpty())
+            } catch (_: IllegalArgumentException) {
+                if (status.getBoolean(KEY_CONNECTED, false)) {
+                    ForegroundReason.WAITING_WINDOW_EVIDENCE
+                } else {
+                    ForegroundReason.NOT_CONNECTED
+                }
+            }
+            return ForegroundState(
+                status = parsedStatus,
+                reasonCode = parsedReason,
+                reason = status.getString(KEY_FOREGROUND_REASON)
+                    ?: if (status.getBoolean(KEY_CONNECTED, false)) "等待原神窗口证据" else "无障碍未连接",
+                observedAtElapsedMs = status.getLong(KEY_FOREGROUND_OBSERVED_MS, 0L),
+                connectionId = status.getString(KEY_CONNECTION_ID),
+                packageName = status.getString(KEY_FOREGROUND_PACKAGE),
+            )
         }
 
-        /**
-         * 通过 UsageStats 取最近一个回到前台的普通应用。无障碍事件对游戏常常不触发，
-         * 悬浮窗/系统弹窗又会把 lastAppPackage 冲掉，这里作为主判据。
-         * 游戏窗口常常没有可读取的无障碍节点，不能直接从活跃窗口可靠取包名。
-         * 未授予“使用情况访问”时返回 null，不回退到可能已过期的无障碍事件。
-         */
-        private fun usageForegroundPackage(): String? {
-            val now = SystemClock.elapsedRealtime()
-            if (now - usageCacheAt < USAGE_CACHE_MS) return usageCachePackage
-            val context = instance ?: appContext ?: return null
-            val manager = context.getSystemService(android.app.usage.UsageStatsManager::class.java)
-                ?: return null
-            val end = System.currentTimeMillis()
-            val events = manager.queryEvents(end - USAGE_LOOKBACK_MS, end) ?: return null
-            val event = android.app.usage.UsageEvents.Event()
-            var last: String? = null
-            while (events.hasNextEvent()) {
-                events.getNextEvent(event)
-                if (event.eventType != android.app.usage.UsageEvents.Event.MOVE_TO_FOREGROUND) continue
-                val pkg = event.packageName ?: continue
-                if (pkg == context.packageName || pkg in TRANSIENT_PACKAGES) continue
-                last = pkg
+        /** `true`/`false` 表示原神是否在前台；未知时返回 `null`。 */
+        fun isGenshinInForeground(): Boolean? = when (foregroundState().status) {
+            ForegroundStatus.FOREGROUND -> true
+            ForegroundStatus.BACKGROUND -> false
+            ForegroundStatus.UNKNOWN -> null
+        }
+
+        fun inputReadiness(boundPackage: String? = null): InputReadiness {
+            instance?.let { return it.inputReadinessLocal(boundPackage) }
+            val extras = boundPackage?.let {
+                Bundle().apply { putString(KEY_PACKAGE, it) }
             }
-            usageCacheAt = now
-            usageCachePackage = last
-            return last
+            val bundle = remoteCall(METHOD_INPUT_READINESS, extras)
+                ?: return InputReadiness(false, "无障碍桥接不可用")
+            return InputReadiness(
+                ready = bundle.getBoolean(KEY_READY, false),
+                reason = bundle.getString(KEY_REASON),
+            )
+        }
+
+        @Suppress("DEPRECATION")
+        fun hasUsageAccess(context: Context): Boolean {
+            val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager
+                ?: return false
+            val mode = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    appOps.unsafeCheckOpNoThrow(
+                        AppOpsManager.OPSTR_GET_USAGE_STATS,
+                        Process.myUid(),
+                        context.packageName,
+                    )
+                } else {
+                    appOps.checkOpNoThrow(
+                        AppOpsManager.OPSTR_GET_USAGE_STATS,
+                        Process.myUid(),
+                        context.packageName,
+                    )
+                }
+            } catch (_: Throwable) {
+                return false
+            }
+            return mode == AppOpsManager.MODE_ALLOWED
+        }
+
+        fun openUsageAccessSettings(context: Context) {
+            try {
+                context.startActivity(
+                    Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            } catch (_: Throwable) {
+                Toast.makeText(
+                    context,
+                    "请到系统设置中为更好的原神开启使用情况访问（可选）",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+
+        internal fun enableDebugForegroundForTest(
+            packageName: String = GenshinPackages.CANDIDATES.first(),
+            withCaptureFrames: Boolean = false,
+        ): Boolean {
+            if (!BuildConfig.DEBUG) return false
+            instance?.let { return it.enableDebugEvidence(packageName, withCaptureFrames) }
+            val extras = Bundle().apply {
+                putString(KEY_PACKAGE, packageName)
+                putBoolean(KEY_DEBUG_CAPTURE, withCaptureFrames)
+            }
+            return remoteCall(METHOD_DEBUG_FOREGROUND, extras)?.getBoolean(KEY_OK, false) == true
+        }
+
+        internal fun disableDebugForegroundForTest(): Boolean {
+            if (!BuildConfig.DEBUG) return false
+            instance?.let { return it.disableDebugEvidence() }
+            return remoteCall(METHOD_DEBUG_FOREGROUND_RESET)?.getBoolean(KEY_OK, false) == true
         }
 
         fun isEnabledInSettings(context: Context): Boolean {
@@ -421,11 +814,16 @@ class InputAccessibilityService : AccessibilityService() {
             recoverCheck = null
         }
 
-        fun openPermit(task: InputTask, batchId: Long): PermitGrant {
-            if (composer() != null) return openPermitLocal(task, batchId)
+        fun openPermit(
+            task: InputTask,
+            batchId: Long,
+            boundPackage: String? = null,
+        ): PermitGrant {
+            if (composer() != null) return openPermitLocal(task, batchId, boundPackage)
             val extras = Bundle().apply {
                 putString(KEY_TASK, task.name)
                 putLong(KEY_BATCH_ID, batchId)
+                if (boundPackage != null) putString(KEY_PACKAGE, boundPackage)
             }
             val bundle = remoteCall(METHOD_PERMIT_OPEN, extras)
                 ?: return PermitGrant(reason = "无障碍桥接不可用")
@@ -435,7 +833,8 @@ class InputAccessibilityService : AccessibilityService() {
             val connection = bundle.getString(KEY_CONNECTION_ID)
                 ?: return PermitGrant(reason = "无障碍连接标识缺失")
             val returnedTask = parseTask(bundle.getString(KEY_TASK)) ?: task
-            return PermitGrant(InputPermit(connection, batchId, returnedTask))
+            val returnedPackage = bundle.getString(KEY_PACKAGE).orEmpty()
+            return PermitGrant(InputPermit(connection, batchId, returnedTask, returnedPackage))
         }
 
         fun revokePermit(permit: InputPermit): Boolean {
@@ -470,6 +869,8 @@ class InputAccessibilityService : AccessibilityService() {
                 when (event) {
                     is CaptureLivenessEvent.SessionStarted ->
                         service.onCaptureSessionStarted(event.session)
+                    is CaptureLivenessEvent.Visibility ->
+                        service.onCaptureVisibility(event.sessionId, event.visible)
                     is CaptureLivenessEvent.Frame ->
                         service.onCaptureFrame(event.metadata)
                     is CaptureLivenessEvent.SessionStopped ->
@@ -479,6 +880,7 @@ class InputAccessibilityService : AccessibilityService() {
             }
             val method = when (event) {
                 is CaptureLivenessEvent.SessionStarted -> METHOD_CAPTURE_SESSION
+                is CaptureLivenessEvent.Visibility -> METHOD_CAPTURE_VISIBILITY
                 is CaptureLivenessEvent.Frame -> METHOD_CAPTURE_FRAME
                 is CaptureLivenessEvent.SessionStopped -> METHOD_CAPTURE_STOPPED
             }
@@ -488,6 +890,10 @@ class InputAccessibilityService : AccessibilityService() {
                     putInt(KEY_WIDTH, event.session.width)
                     putInt(KEY_HEIGHT, event.session.height)
                     putLong(KEY_CAPTURE_STARTED_MS, event.session.startedElapsedMs)
+                }
+                is CaptureLivenessEvent.Visibility -> Bundle().apply {
+                    putLong(KEY_CAPTURE_SESSION_ID, event.sessionId)
+                    putBoolean(KEY_VISIBLE, event.visible)
                 }
                 is CaptureLivenessEvent.Frame -> Bundle().apply {
                     putLong(KEY_CAPTURE_SESSION_ID, event.metadata.sessionId)
@@ -532,11 +938,55 @@ class InputAccessibilityService : AccessibilityService() {
             return when (method) {
                 METHOD_STATUS -> Bundle().apply {
                     val safety = touchSafety.snapshot()
+                    val foreground = foregroundEvidence.snapshot()
+                    val capture = foregroundEvidence.captureSnapshot()
                     putBoolean(KEY_CONNECTED, instance != null)
-                    putString(KEY_CONNECTION_ID, permitAuthority.currentConnectionId())
-                    putString(KEY_LAST_PACKAGE, lastAppPackage)
+                    putString(KEY_CONNECTION_ID, foreground.connectionId ?: permitAuthority.currentConnectionId())
+                    putString(KEY_FOREGROUND_STATE, foreground.status.name)
+                    putString(KEY_FOREGROUND_REASON_CODE, foreground.reasonCode.name)
+                    putString(KEY_FOREGROUND_REASON, foreground.reason)
+                    putLong(KEY_FOREGROUND_OBSERVED_MS, foreground.observedAtElapsedMs)
+                    putString(KEY_FOREGROUND_PACKAGE, foreground.packageName)
+                    putBoolean(KEY_CAPTURE_RUNNING, capture.sessionId != null)
+                    putLong(KEY_CAPTURE_SESSION_ID, capture.sessionId ?: 0L)
+                    putInt(KEY_WIDTH, capture.width ?: 0)
+                    putInt(KEY_HEIGHT, capture.height ?: 0)
+                    putLong(KEY_CAPTURE_LAST_SEQUENCE, capture.lastSequence ?: 0L)
+                    putLong(KEY_CAPTURE_LAST_ARRIVAL_MS, capture.lastArrivalElapsedMs ?: 0L)
                     putBoolean(KEY_RECOVERY_REQUIRED, safety.manualRecoveryRequired)
                     putString(KEY_RECOVERY_REASON, safety.reason)
+                }
+                METHOD_INPUT_READINESS -> {
+                    val service = instance
+                    if (service == null) {
+                        Bundle().apply {
+                            putBoolean(KEY_OK, false)
+                            putBoolean(KEY_READY, false)
+                            putString(KEY_REASON, "无障碍未连接")
+                        }
+                    } else {
+                        val boundPackage = extras?.getString(KEY_PACKAGE)?.takeIf { it.isNotBlank() }
+                        val readiness = service.inputReadinessLocal(boundPackage)
+                        Bundle().apply {
+                            putBoolean(KEY_OK, true)
+                            putBoolean(KEY_READY, readiness.ready)
+                            putString(KEY_REASON, readiness.reason)
+                        }
+                    }
+                }
+                METHOD_DEBUG_FOREGROUND -> {
+                    val service = instance
+                    val pkg = extras?.getString(KEY_PACKAGE)
+                    val ok = BuildConfig.DEBUG && service != null && pkg != null &&
+                        service.enableDebugEvidence(
+                            pkg,
+                            extras.getBoolean(KEY_DEBUG_CAPTURE, false),
+                        )
+                    okBundle(ok)
+                }
+                METHOD_DEBUG_FOREGROUND_RESET -> {
+                    val service = instance
+                    okBundle(BuildConfig.DEBUG && service != null && service.disableDebugEvidence())
                 }
                 METHOD_CLICK -> handleDispatch(extras) { composer, permit ->
                     composer.tap(
@@ -634,6 +1084,15 @@ class InputAccessibilityService : AccessibilityService() {
                         okBundle(false)
                     } else {
                         service.onCaptureSessionStarted(session)
+                        okBundle(true)
+                    }
+                }
+                METHOD_CAPTURE_VISIBILITY -> {
+                    val service = instance
+                    if (service == null || extras?.containsKey(KEY_CAPTURE_SESSION_ID) != true) {
+                        okBundle(false)
+                    } else {
+                        service.onCaptureVisibility(extras.getLong(KEY_CAPTURE_SESSION_ID), extras.getBoolean(KEY_VISIBLE))
                         okBundle(true)
                     }
                 }
@@ -794,20 +1253,56 @@ class InputAccessibilityService : AccessibilityService() {
 
         private fun composer(): GestureComposer? = instance?.composer
 
-        private fun openPermitLocal(task: InputTask, batchId: Long): PermitGrant {
+        private fun currentInputBlockReason(boundPackage: String?, now: Long): String? {
+            val snapshot = touchSafety.snapshot()
+            if (snapshot.manualRecoveryRequired) return "输入尚未恢复"
+            if (!snapshot.releaseConfirmed) return "触点尚未确认释放"
+            return foregroundEvidence.businessInputBlockReason(boundPackage, now)
+        }
+
+        private fun openPermitLocal(
+            task: InputTask,
+            batchId: Long,
+            boundPackage: String?,
+        ): PermitGrant {
             val existing = permitAuthority.activePermit()
             if (existing != null && existing.task == task && existing.batchId == batchId) {
+                if (boundPackage != null && existing.packageName != boundPackage) {
+                    return PermitGrant(reason = "操作批次已绑定其他客户端")
+                }
                 return if (permitAuthority.validate(existing)) {
                     PermitGrant(existing)
                 } else {
-                    PermitGrant(reason = "输入尚未恢复")
+                    PermitGrant(
+                        reason = currentInputBlockReason(existing.packageName, SystemClock.elapsedRealtime())
+                            ?: "输入许可已撤销",
+                    )
                 }
+            }
+            val now = SystemClock.elapsedRealtime()
+            val snapshot = foregroundEvidence.snapshot(now)
+            if (snapshot.status != ForegroundStatus.FOREGROUND || snapshot.packageName == null) {
+                return PermitGrant(reason = snapshot.reason)
+            }
+            val currentPackage = snapshot.packageName
+            if (!GenshinPackages.isSupportedGamePackage(currentPackage)) {
+                return PermitGrant(reason = "不支持的客户端：$currentPackage")
+            }
+            val bound = boundPackage ?: currentPackage
+            if (!GenshinPackages.isSupportedGamePackage(bound)) {
+                return PermitGrant(reason = "不支持的客户端：$bound")
+            }
+            if (bound != currentPackage) {
+                return PermitGrant(reason = "绑定的客户端不在前台：$bound")
+            }
+            currentInputBlockReason(bound, now)?.let { reason ->
+                return PermitGrant(reason = reason)
             }
             val activeComposer = composer() ?: return PermitGrant(reason = "无障碍未连接")
             if (!activeComposer.canStartNewBatch()) {
                 return PermitGrant(reason = "触点尚未释放")
             }
-            return permitAuthority.open(task, batchId)
+            return permitAuthority.open(task, batchId, bound)
         }
 
         private fun handleOpenPermit(extras: Bundle?): Bundle {
@@ -817,7 +1312,8 @@ class InputAccessibilityService : AccessibilityService() {
                 return openPermitBundle(PermitGrant(reason = "缺少操作批次"))
             }
             val batchId = extras.getLong(KEY_BATCH_ID)
-            val grant = openPermitLocal(task, batchId)
+            val boundPackage = extras.getString(KEY_PACKAGE)?.takeIf { it.isNotBlank() }
+            val grant = openPermitLocal(task, batchId, boundPackage)
             return openPermitBundle(grant)
         }
 
@@ -828,6 +1324,7 @@ class InputAccessibilityService : AccessibilityService() {
                 putString(KEY_CONNECTION_ID, permit.connectionId)
                 putLong(KEY_BATCH_ID, permit.batchId)
                 putString(KEY_TASK, permit.task.name)
+                putString(KEY_PACKAGE, permit.packageName)
             } else {
                 putString(KEY_REASON, grant.reason)
             }
@@ -852,6 +1349,7 @@ class InputAccessibilityService : AccessibilityService() {
             extras.putString(KEY_CONNECTION_ID, permit.connectionId)
             extras.putLong(KEY_BATCH_ID, permit.batchId)
             extras.putString(KEY_TASK, permit.task.name)
+            extras.putString(KEY_PACKAGE, permit.packageName)
             val localComposer = composer()
             if (localComposer != null) return local(localComposer, permit, envelope)
             val bundle = if (envelope == null) {
@@ -974,6 +1472,7 @@ class InputAccessibilityService : AccessibilityService() {
             putString(KEY_CONNECTION_ID, permit.connectionId)
             putLong(KEY_BATCH_ID, permit.batchId)
             putString(KEY_TASK, permit.task.name)
+            putString(KEY_PACKAGE, permit.packageName)
         }
 
         private fun scopeBundle(scope: InputBatch): Bundle = Bundle().apply {
@@ -1035,7 +1534,7 @@ class InputAccessibilityService : AccessibilityService() {
             val connection = getString(KEY_CONNECTION_ID)?.takeIf { it.isNotBlank() } ?: return null
             if (!containsKey(KEY_BATCH_ID)) return null
             val task = parseTask(getString(KEY_TASK)) ?: return null
-            return InputPermit(connection, getLong(KEY_BATCH_ID), task)
+            return InputPermit(connection, getLong(KEY_BATCH_ID), task, getString(KEY_PACKAGE).orEmpty())
         }
 
         private fun Bundle?.captureSessionOrNull(): CaptureSessionInfo? {

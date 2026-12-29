@@ -17,6 +17,7 @@ data class InputPermit(
     val connectionId: String,
     val batchId: Long,
     val task: InputTask,
+    val packageName: String = "",
 ) {
     val batch: InputBatch get() = InputBatch(connectionId, batchId)
 }
@@ -41,6 +42,7 @@ internal class InputPermitAuthority(
     private val newConnectionId: () -> String = { UUID.randomUUID().toString() },
     private val inputAllowed: () -> Boolean = { true },
     private val onUnknown: (String) -> Unit = {},
+    private val permitAllowed: (InputPermit) -> Boolean = { true },
 ) {
     private var connectionId: String? = null
     private var active: InputPermit? = null
@@ -62,17 +64,22 @@ internal class InputPermitAuthority(
     }
 
     @Synchronized
-    fun open(task: InputTask, batchId: Long): PermitGrant {
+    fun open(task: InputTask, batchId: Long): PermitGrant = open(task, batchId, "")
+
+    @Synchronized
+    fun open(task: InputTask, batchId: Long, packageName: String): PermitGrant {
         val connection = connectionId ?: return PermitGrant(reason = "无障碍未连接")
         active?.let { current ->
             if (current.task == task && current.batchId == batchId) {
-                return if (inputAllowed()) PermitGrant(current) else PermitGrant(reason = "输入尚未恢复")
+                if (current.packageName != packageName) return PermitGrant(reason = "操作批次已绑定其他客户端")
+                return if (validate(current)) PermitGrant(current) else PermitGrant(reason = "输入许可条件不满足")
             }
         }
         if (batchId in revokedBatches) return PermitGrant(reason = "操作批次已撤销")
         if (!inputAllowed()) return PermitGrant(reason = "输入尚未恢复")
+        val permit = InputPermit(connection, batchId, task, packageName)
+        if (!permitAllowed(permit)) return PermitGrant(reason = "输入许可条件不满足")
         active?.let { revokedBatches += it.batchId }
-        val permit = InputPermit(connection, batchId, task)
         active = permit
         return PermitGrant(permit)
     }
@@ -104,6 +111,7 @@ internal class InputPermitAuthority(
         return connectionId == permit.connectionId &&
             active == permit &&
             inputAllowed() &&
+            permitAllowed(permit) &&
             permit.batchId !in revokedBatches
     }
 

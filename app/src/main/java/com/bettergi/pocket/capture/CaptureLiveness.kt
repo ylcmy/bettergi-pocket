@@ -29,6 +29,7 @@ enum class CaptureStopReason {
 
 sealed interface CaptureLivenessEvent {
     data class SessionStarted(val session: CaptureSessionInfo) : CaptureLivenessEvent
+    data class Visibility(val sessionId: Long, val visible: Boolean) : CaptureLivenessEvent
     data class Frame(val metadata: CaptureFrameMetadata) : CaptureLivenessEvent
     data class SessionStopped(
         val sessionId: Long,

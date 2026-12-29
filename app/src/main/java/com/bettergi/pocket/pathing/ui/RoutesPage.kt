@@ -158,7 +158,11 @@ class RoutesPage(c: Context, private val wide: Boolean, private val state: Route
     fun refreshPreflight() {
         val check = preflight(); warning.visibility = if (check.ready) GONE else VISIBLE
         warningText.text = check.reason
-        warningAction.text = if (check.action == PathingPreflight.Action.InputRecovery) "恢复输入" else "去开启"
+        warningAction.text = when (check.action) {
+            PathingPreflight.Action.InputRecovery -> "恢复输入"
+            PathingPreflight.Action.UsageAccess -> "可选授权"
+            else -> "去开启"
+        }
         warningAction.visibility = if (check.action == null) GONE else VISIBLE
         executeButton.isEnabled = selection.isNotEmpty() && catalog != null && check.ready
         executeButton.setTextColor(androidx.core.content.ContextCompat.getColor(context,

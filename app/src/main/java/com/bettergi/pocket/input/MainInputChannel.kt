@@ -69,6 +69,9 @@ sealed interface InputGesture {
 interface InputBridge {
     fun openPermit(task: InputTask, batchId: Long): PermitGrant
 
+    fun openPermit(task: InputTask, batchId: Long, boundPackage: String?): PermitGrant =
+        openPermit(task, batchId)
+
     fun revokePermit(permit: InputPermit): Boolean
 
     fun releaseBatch(scope: InputBatch, timeoutMs: Long): Boolean
@@ -175,6 +178,7 @@ class MainInputChannel(
 
     private class OpenRequest(
         val task: InputTask,
+        val boundPackage: String?,
         val result: CompletableFuture<InputSession?>,
         val cancelled: AtomicBoolean = AtomicBoolean(false),
     )
@@ -202,9 +206,15 @@ class MainInputChannel(
     fun open(
         task: InputTask,
         timeoutMs: Long = OPEN_TIMEOUT_MS,
+    ): InputSession? = open(task, null, timeoutMs)
+
+    fun open(
+        task: InputTask,
+        boundPackage: String?,
+        timeoutMs: Long = OPEN_TIMEOUT_MS,
     ): InputSession? {
         if (closed) return null
-        val request = OpenRequest(task, CompletableFuture())
+        val request = OpenRequest(task, boundPackage, CompletableFuture())
         control.execute { submitOpen(request) }
         return try {
             request.result.get(timeoutMs, TimeUnit.MILLISECONDS)
@@ -323,7 +333,8 @@ class MainInputChannel(
         }
         val current = active
         if (current != null && closing == null && !opening &&
-            current.isActive() && current.permit.task == request.task
+            current.isActive() && current.permit.task == request.task &&
+            (request.boundPackage == null || current.permit.packageName == request.boundPackage)
         ) {
             request.result.complete(current)
             return
@@ -348,11 +359,21 @@ class MainInputChannel(
             opening = true
             val batchId = batchIds()
             submitRpc(
-                action = { bridge.openPermit(request.task, batchId) },
+                action = {
+                    if (request.boundPackage == null) {
+                        bridge.openPermit(request.task, batchId)
+                    } else {
+                        bridge.openPermit(request.task, batchId, request.boundPackage)
+                    }
+                },
                 onFailure = { PermitGrant(reason = "桥接不可用") },
             ) { grant ->
                 val permit = grant.permit
-                if (request.cancelled.get()) {
+                val invalid = request.cancelled.get() ||
+                    permit == null ||
+                    permit.task != request.task ||
+                    (request.boundPackage != null && permit.packageName != request.boundPackage)
+                if (invalid) {
                     if (permit != null) {
                         submitRpc(
                             action = { bridge.revokePermit(permit) },
@@ -363,10 +384,6 @@ class MainInputChannel(
                     } else {
                         finishOpen(request, null)
                     }
-                    return@submitRpc
-                }
-                if (permit == null || permit.task != request.task) {
-                    finishOpen(request, null)
                     return@submitRpc
                 }
                 val session = InputSession(permit, this)

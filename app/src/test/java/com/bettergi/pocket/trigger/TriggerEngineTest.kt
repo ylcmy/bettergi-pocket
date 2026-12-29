@@ -242,6 +242,7 @@ class TriggerEngineTest {
         var enforceActivePermit = false
         var activePermit: InputPermit? = null
         var serviceConnection = "conn-1"
+        var openRejection: String? = null
         private var connectionGeneration = 1
 
         fun reconnectService() {
@@ -252,6 +253,7 @@ class TriggerEngineTest {
 
         override fun openPermit(task: InputTask, batchId: Long): PermitGrant {
             events += "open:$task:$batchId"
+            if (openRejection != null) return PermitGrant(reason = openRejection)
             return PermitGrant(InputPermit(serviceConnection, batchId, task).also { activePermit = it })
         }
 
@@ -961,6 +963,22 @@ class TriggerEngineTest {
         } finally {
             engine.release()
             channel.close()
+        }
+    }
+
+    @Test
+    fun `realtime submits no click when foreground permit is unavailable`() {
+        val feature = ScriptedFeature(
+            key = "AutoSkip",
+            priority = TriggerPriority.AUTO_SKIP,
+            decide = { _, _ -> FeatureDecision.RequestAction(ClickAction(10, 20)) },
+        )
+        Harness(listOf(feature), nextBatch = { 45L }).use { harness ->
+            harness.bridge.openRejection = "原神不在前台"
+            harness.engine.start()
+            harness.tickAt(1_010L)
+            assertTrue(harness.actions.submissions.isEmpty())
+            assertEquals(listOf("open:REALTIME:45"), harness.bridge.events.toList())
         }
     }
 
