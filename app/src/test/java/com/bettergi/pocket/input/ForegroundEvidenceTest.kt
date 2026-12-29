@@ -456,6 +456,83 @@ class ForegroundEvidenceTest {
         assertEquals(ForegroundStatus.FOREGROUND, authority.observeProjection(DISPLAY, false).status)
     }
 
+    private val permits = InputPermitAuthority(
+        permitAllowed = { authority.businessInputBlockReason(it.packageName) == null },
+    )
+    private val guard = ForegroundPermitGuard(authority, permits) {}
+    private val liveness = CaptureLivenessCoordinator(
+        nowElapsedMs = { now },
+        scheduler = CaptureDeadlineScheduler { _, _ -> CaptureScheduledTask {} },
+        onStalled = { permits.revokeActive() },
+    )
+
+    private fun frame(sequence: Long) {
+        val metadata = CaptureFrameMetadata(7, sequence, now, 1080, 2400)
+        guard.refresh {
+            assertTrue(liveness.onFrame(metadata))
+            assertTrue(authority.onCaptureFrame(metadata))
+        }
+    }
+
+    private fun startRoute(): InputPermit {
+        authority.connect(permits.connect())
+        val session = CaptureSessionInfo(7, 1080, 2400, now)
+        liveness.onSessionStarted(session)
+        authority.onCaptureSessionStarted(session)
+        authority.captureVisibility(7, true)
+        authority.windowChanged(OFFICIAL, true)
+        frame(1)
+        authority.observeProjection(DISPLAY, false)
+        return permits.open(InputTask.PATHING, 1, OFFICIAL).permit!!
+    }
+
+    @Test
+    fun `late frame cannot rescue route when hold watchdog has not run`() {
+        val route = startRoute()
+        liveness.onHoldChanged(true)
+        now += 600
+        frame(2)
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, permits.dispatch(route) { true }.receipt)
+    }
+
+    @Test
+    fun `fresh frames after expiry cannot reopen the old route batch`() {
+        val route = startRoute()
+        now += 501
+        frame(2)
+        now += 100
+        frame(3)
+        assertNull(authority.businessInputBlockReason(OFFICIAL))
+        assertNull(permits.open(InputTask.PATHING, route.batchId, OFFICIAL).permit)
+        assertFalse(permits.dispatch(route) { true }.reachedSystem)
+    }
+
+    @Test
+    fun `fresh transition after window expiry cannot restore the old route`() {
+        val route = startRoute()
+        for (sequence in 2L..4L) {
+            now += 500
+            frame(sequence)
+        }
+        now++
+        authority.windowChanged(OFFICIAL, true)
+        val state = guard.refresh { authority.observeProjection(DISPLAY, false) }
+        assertEquals(ForegroundStatus.FOREGROUND, state.status)
+        assertFalse(permits.dispatch(route) { true }.reachedSystem)
+    }
+
+    @Test
+    fun `continuous frames at the deadline keep the same route live`() {
+        val route = startRoute()
+        liveness.onHoldChanged(true)
+        for (sequence in 2L..6L) {
+            now += 500
+            frame(sequence)
+            guard.refresh { authority.observeProjection(DISPLAY, false) }
+        }
+        assertEquals(DispatchReceipt.ACCEPTED, permits.dispatch(route) { true }.receipt)
+    }
+
     private companion object {
         const val OFFICIAL = "com.miHoYo.Yuanshen"
         val DISPLAY = IntSize(1080, 2400)
