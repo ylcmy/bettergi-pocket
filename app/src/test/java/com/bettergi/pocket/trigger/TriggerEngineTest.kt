@@ -10,6 +10,9 @@ import com.bettergi.pocket.feature.autoskip.AutoSkipObservation
 import com.bettergi.pocket.feature.autoskip.AutoSkipVision
 import com.bettergi.pocket.input.AutomationAction
 import com.bettergi.pocket.input.AutomationController
+import com.bettergi.pocket.input.CaptureDeadlineScheduler
+import com.bettergi.pocket.input.CaptureLivenessCoordinator
+import com.bettergi.pocket.input.CaptureScheduledTask
 import com.bettergi.pocket.input.ClickAction
 import com.bettergi.pocket.input.DispatchReceipt
 import com.bettergi.pocket.input.InputBatch
@@ -21,6 +24,7 @@ import com.bettergi.pocket.input.InputTask
 import com.bettergi.pocket.input.MainInputChannel
 import com.bettergi.pocket.input.PermitGrant
 import com.bettergi.pocket.input.RealtimeActionEnvelope
+import com.bettergi.pocket.input.RealtimeGrant
 import com.bettergi.pocket.pathing.TaskGate
 import com.bettergi.pocket.pathing.TaskGateSnapshot
 import com.bettergi.pocket.recognition.CaptureContent
@@ -52,7 +56,11 @@ class TriggerEngineTest {
         var current = initial
         private val listeners = ArrayList<(TriggerSettings) -> Unit>()
 
-        override fun get(): TriggerSettings = current
+        var onRead: (() -> Unit)? = null
+        override fun get(): TriggerSettings {
+            onRead?.invoke()
+            return current
+        }
 
         override fun addListener(listener: (TriggerSettings) -> Unit) {
             listeners += listener
@@ -812,6 +820,29 @@ class TriggerEngineTest {
     }
 
     @Test
+    fun `next frame cannot slip between acceptance validation and cooldown`() {
+        val future = CompletableFuture<DispatchReceipt>()
+        val actions = RecordingActions().apply { enqueueFuture(future) }
+        val feature = ScriptedFeature(
+            key = "AutoSkip",
+            priority = TriggerPriority.AUTO_SKIP,
+            decide = { _, _ -> FeatureDecision.RequestAction(ClickAction(10, 20), 400L, "option") },
+        )
+        Harness(listOf(feature), actions = actions).use { harness ->
+            harness.engine.start()
+            harness.tickAt(1_010L)
+            harness.settingsSource.onRead = {
+                harness.settingsSource.onRead = null
+                harness.capture.setFrame(1L, 2L, 1_020L)
+                harness.tickAt(1_030L)
+            }
+            future.complete(DispatchReceipt.ACCEPTED)
+            assertEquals(2, feature.ticks.get())
+            assertEquals(1, actions.submissions.size)
+        }
+    }
+
+    @Test
     fun `late accepted result after stop does not consume cooldown`() {
         val future = CompletableFuture<DispatchReceipt>()
         val actions = RecordingActions().apply { enqueueFuture(future) }
@@ -948,6 +979,44 @@ class TriggerEngineTest {
             harness.tickAt(1_010L)
             assertTrue(harness.actions.submissions.isEmpty())
             assertEquals(listOf("open:REALTIME:45"), harness.bridge.events.toList())
+        }
+    }
+
+    @Test
+    fun `in flight action loses dispatch permission immediately on settings or epoch change`() {
+        val feature = ScriptedFeature("AutoSkip") { _, _ ->
+            FeatureDecision.RequestAction(ClickAction(10, 20))
+        }
+        for (changeSettings in listOf(true, false)) {
+            Harness(listOf(feature)).use { harness ->
+                harness.actions.enqueueFuture(CompletableFuture())
+                harness.engine.start()
+                harness.tickAt(1_010L)
+                val submitted = harness.actions.submissions.single().envelope
+                // 模拟另一进程只能看到撤销信号，不能读取引擎或设置。
+                val closed = CompletableFuture<Unit>()
+                val source = requireNotNull(submitted.grant)
+                source.revoked.thenRun { closed.complete(Unit) }
+                val envelope = submitted.copy(
+                    grant = RealtimeGrant(source.epoch, source.featureKey) { !closed.isDone },
+                )
+                val authority = CaptureLivenessCoordinator(
+                    nowElapsedMs = { 1_010L },
+                    scheduler = CaptureDeadlineScheduler { _, _ -> CaptureScheduledTask {} },
+                    onStalled = {},
+                )
+                authority.onSessionStarted(harness.capture.session!!)
+                assertTrue(authority.onFrame(harness.capture.lastFrame!!))
+                assertTrue(authority.allowsRealtimeAction(envelope, 1_010L))
+                if (changeSettings) {
+                    harness.settingsSource.update(enabledSettings().copy(autoSkipEnabled = false))
+                    harness.settingsSource.update(enabledSettings())
+                } else {
+                    TaskGate.enterExclusive(1_011L)
+                    TaskGate.exitExclusive(1_012L)
+                }
+                assertFalse(authority.allowsRealtimeAction(envelope, 1_013L))
+            }
         }
     }
 

@@ -164,10 +164,14 @@ class CaptureLivenessCoordinatorTest {
             featureKey = "AutoSkip",
             capturedAtElapsedMs = 1_100L,
             batch = InputBatch("conn", 1L),
+            grant = RealtimeGrant(4L, "AutoSkip") { true },
         )
 
         now = 1_600L
         assertTrue(coordinator.allowsRealtimeAction(envelope, now))
+        assertTrue(!coordinator.allowsRealtimeAction(envelope.copy(grant = null), now))
+        assertTrue(!coordinator.allowsRealtimeAction(envelope.copy(taskGateEpoch = 5L), now))
+        assertTrue(!coordinator.allowsRealtimeAction(envelope.copy(featureKey = "AutoPick"), now))
         assertTrue(!coordinator.allowsRealtimeAction(envelope.copy(captureSessionId = 8L), now))
         assertTrue(!coordinator.allowsRealtimeAction(envelope.copy(captureSequence = 2L), now))
 

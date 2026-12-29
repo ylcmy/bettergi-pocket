@@ -9,12 +9,21 @@ class TriggerSettingsRepository(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val lock = Any()
     private val listeners = CopyOnWriteArrayList<(TriggerSettings) -> Unit>()
+    private val inputListeners = CopyOnWriteArrayList<(TriggerSettings) -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var current: TriggerSettings = readFromPrefs()
 
     fun get(): TriggerSettings = current
+
+    internal fun addInputListener(listener: (TriggerSettings) -> Unit) {
+        inputListeners.add(listener)
+    }
+
+    internal fun removeInputListener(listener: (TriggerSettings) -> Unit) {
+        inputListeners.remove(listener)
+    }
 
     fun addListener(listener: (TriggerSettings) -> Unit) {
         listeners.add(listener)
@@ -51,6 +60,8 @@ class TriggerSettingsRepository(context: Context) {
             val old = current
             val updated = transform(old)
             if (updated == old) return
+            // 输入撤销不能排在主线程 UI 通知之后。
+            inputListeners.forEach { it(updated) }
             current = updated
             newValue = updated
             prefs.edit()

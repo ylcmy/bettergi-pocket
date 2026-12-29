@@ -14,10 +14,14 @@ import android.os.Bundle
 import android.os.DeadObjectException
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.RemoteException
 import android.os.SystemClock
 import android.provider.Settings
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import android.util.Log
 import android.util.DisplayMetrics
 import android.view.WindowManager
@@ -535,6 +539,9 @@ class InputAccessibilityService : AccessibilityService() {
         private const val KEY_CAPTURE_LAST_ARRIVAL_MS = "capture_last_arrival_ms"
         private const val KEY_WIDTH = "width"
         private const val KEY_HEIGHT = "height"
+        private const val KEY_ACTION_GRANT = "action_grant"
+        private const val KEY_GRANT_EPOCH = "grant_epoch"
+        private const val KEY_GRANT_FEATURE = "grant_feature"
         private const val KEY_ACTION_CAPTURE_SESSION_ID = "action_capture_session_id"
         private const val KEY_ACTION_CAPTURE_SEQUENCE = "action_capture_sequence"
         private const val KEY_ACTION_TASK_GATE_EPOCH = "action_task_gate_epoch"
@@ -1345,7 +1352,27 @@ class InputAccessibilityService : AccessibilityService() {
             extras.putString(KEY_PACKAGE, permit.packageName)
             val localComposer = composer()
             if (localComposer != null) return local(localComposer, permit, envelope)
-            val bundle = remoteCall(method, extras)
+            val bundle = if (envelope == null) {
+                remoteCall(method, extras)
+            } else {
+                val grant = envelope.grant ?: return DispatchReceipt.NOT_ACCEPTED
+                val pipe = try {
+                    ParcelFileDescriptor.createPipe()
+                } catch (_: java.io.IOException) {
+                    return DispatchReceipt.NOT_ACCEPTED
+                }
+                pipe[0].use { reader ->
+                    pipe[1].use { writer ->
+                        // 只传读端。撤销直接触发 HUP，无障碍主线程不反向等待主进程。
+                        grant.revoked.thenRun { writer.close() }
+                        if (!grant.allows(envelope)) return DispatchReceipt.NOT_ACCEPTED
+                        extras.putLong(KEY_GRANT_EPOCH, grant.epoch)
+                        extras.putString(KEY_GRANT_FEATURE, grant.featureKey)
+                        extras.putParcelable(KEY_ACTION_GRANT, reader)
+                        remoteCall(method, extras)
+                    }
+                }
+            }
             val receipt = parseReceipt(bundle?.getString(KEY_RECEIPT))
             if (bundle == null || receipt == null) {
                 reportUnknown(permit, "手势派发结果未知")
@@ -1365,11 +1392,23 @@ class InputAccessibilityService : AccessibilityService() {
             extras: Bundle?,
             block: (GestureComposer, InputPermit, RealtimeActionEnvelope?) -> DispatchReceipt,
         ): Bundle {
+            @Suppress("DEPRECATION")
+            val reader = extras?.getParcelable<ParcelFileDescriptor>(KEY_ACTION_GRANT)
+            return reader.use {
+                dispatchReceived(extras, reader, block)
+            }
+        }
+
+        private fun dispatchReceived(
+            extras: Bundle?,
+            reader: ParcelFileDescriptor?,
+            block: (GestureComposer, InputPermit, RealtimeActionEnvelope?) -> DispatchReceipt,
+        ): Bundle {
             val activeComposer = composer() ?: return receiptBundle(DispatchReceipt.NOT_ACCEPTED)
             val permit = extras.permitOrNull() ?: return receiptBundle(DispatchReceipt.NOT_ACCEPTED)
             val hasEnvelope = extras?.containsKey(KEY_ACTION_CAPTURE_SESSION_ID) == true
-            val envelope = extras.realtimeActionEnvelopeOrNull()
-            if (hasEnvelope && envelope == null) return receiptBundle(DispatchReceipt.NOT_ACCEPTED)
+            val envelope = extras.realtimeActionEnvelopeOrNull(reader)
+            if ((hasEnvelope || reader != null) && envelope == null) return receiptBundle(DispatchReceipt.NOT_ACCEPTED)
             val receipt = try {
                 block(activeComposer, permit, envelope)
             } catch (error: RuntimeException) {
@@ -1451,8 +1490,8 @@ class InputAccessibilityService : AccessibilityService() {
             putLong(KEY_ACTION_BATCH_ID, envelope.batch.batchId)
         }
 
-        private fun Bundle?.realtimeActionEnvelopeOrNull(): RealtimeActionEnvelope? {
-            if (this == null ||
+        private fun Bundle?.realtimeActionEnvelopeOrNull(reader: ParcelFileDescriptor?): RealtimeActionEnvelope? {
+            if (this == null || reader == null ||
                 !containsKey(KEY_ACTION_CAPTURE_SESSION_ID) ||
                 !containsKey(KEY_ACTION_CAPTURE_SEQUENCE) ||
                 !containsKey(KEY_ACTION_TASK_GATE_EPOCH) ||
@@ -1466,7 +1505,21 @@ class InputAccessibilityService : AccessibilityService() {
             val batchConnection = getString(KEY_ACTION_BATCH_CONNECTION_ID)?.takeIf { it.isNotBlank() }
                 ?: return null
             val featureKey = getString(KEY_ACTION_FEATURE_KEY)?.takeIf { it.isNotBlank() } ?: return null
+            if (!containsKey(KEY_GRANT_EPOCH)) return null
+            val grantFeature = getString(KEY_GRANT_FEATURE) ?: return null
+            val grant = RealtimeGrant(getLong(KEY_GRANT_EPOCH), grantFeature) {
+                val poll = StructPollfd().apply {
+                    fd = reader.fileDescriptor
+                    events = OsConstants.POLLIN.toShort()
+                }
+                try {
+                    poll.fd.valid() && Os.poll(arrayOf(poll), 0) == 0
+                } catch (_: android.system.ErrnoException) {
+                    false
+                }
+            }
             return RealtimeActionEnvelope(
+                grant = grant,
                 captureSessionId = getLong(KEY_ACTION_CAPTURE_SESSION_ID),
                 captureSequence = getLong(KEY_ACTION_CAPTURE_SEQUENCE),
                 taskGateEpoch = getLong(KEY_ACTION_TASK_GATE_EPOCH),
