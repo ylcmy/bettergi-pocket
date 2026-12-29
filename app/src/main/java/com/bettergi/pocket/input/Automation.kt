@@ -1,5 +1,7 @@
 package com.bettergi.pocket.input
 
+import java.util.concurrent.CompletableFuture
+
 sealed interface AutomationAction
 
 data class ClickAction(
@@ -9,11 +11,15 @@ data class ClickAction(
 ) : AutomationAction
 
 interface AutomationController {
-    fun execute(action: AutomationAction)
+    fun execute(session: InputSession?, action: AutomationAction): CompletableFuture<DispatchReceipt>
 }
 
 object NoOpAutomationController : AutomationController {
-    override fun execute(action: AutomationAction) = Unit
+    override fun execute(
+        session: InputSession?,
+        action: AutomationAction,
+    ): CompletableFuture<DispatchReceipt> =
+        CompletableFuture.completedFuture(DispatchReceipt.NOT_ACCEPTED)
 }
 
 interface ActionEmitter {

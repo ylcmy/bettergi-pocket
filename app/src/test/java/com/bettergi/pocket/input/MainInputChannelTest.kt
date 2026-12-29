@@ -1,0 +1,230 @@
+package com.bettergi.pocket.input
+
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MainInputChannelTest {
+    private class RecordingBridge : InputBridge {
+        val events = CopyOnWriteArrayList<String>()
+        var dispatchGate: CountDownLatch? = null
+        var dispatchEntered = CountDownLatch(0)
+        var nextDispatchReceipt = DispatchReceipt.ACCEPTED
+        var throwOnDispatch = false
+        var openGate: CountDownLatch? = null
+        var openEntered = CountDownLatch(0)
+        var locked = false
+
+        override fun openPermit(task: InputTask, batchId: Long): PermitGrant {
+            events += "open:$task:$batchId"
+            openEntered.countDown()
+            openGate?.await(5, TimeUnit.SECONDS)
+            if (locked) return PermitGrant(reason = "输入尚未恢复")
+            return PermitGrant(InputPermit("conn-1", batchId, task))
+        }
+
+        override fun revokePermit(permit: InputPermit): Boolean {
+            events += "revoke:${permit.task}:${permit.batchId}"
+            return true
+        }
+
+        override fun releaseBatch(scope: InputBatch, timeoutMs: Long): Boolean {
+            events += "cleanup:${scope.batchId}"
+            return true
+        }
+
+        override fun reportUnknown(permit: InputPermit, reason: String): Boolean {
+            events += "unknown:${permit.batchId}"
+            locked = true
+            return true
+        }
+
+        override fun dispatch(permit: InputPermit, gesture: InputGesture): DispatchReceipt {
+            events += "dispatch:${permit.batchId}:${gesture.kind}"
+            dispatchEntered.countDown()
+            dispatchGate?.await(5, TimeUnit.SECONDS)
+            if (throwOnDispatch) error("bridge timeout")
+            return nextDispatchReceipt
+        }
+    }
+
+    @Test
+    fun `stop revokes first discards queued actions then cleans original batch`() {
+        val bridge = RecordingBridge()
+        val channel = MainInputChannel(bridge = bridge, batchIds = { 41L })
+        try {
+            val session = channel.open(InputTask.REALTIME)
+            assertNotNull(session)
+            assertTrue(session!!.isActive())
+
+            val gate = CountDownLatch(1)
+            bridge.dispatchGate = gate
+            bridge.dispatchEntered = CountDownLatch(1)
+            val first = session.dispatch(InputGesture.Tap(10, 20))
+            assertTrue(bridge.dispatchEntered.await(2, TimeUnit.SECONDS))
+            val queued = session.dispatch(InputGesture.Tap(30, 40))
+
+            val closing = session.cancel()
+            waitUntil { "revoke:REALTIME:41" in bridge.events }
+            assertFalse("queued action is discarded immediately", queued.get(1, TimeUnit.SECONDS) == DispatchReceipt.ACCEPTED)
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, queued.get(1, TimeUnit.SECONDS))
+
+            gate.countDown()
+            assertEquals(DispatchReceipt.ACCEPTED, first.get(2, TimeUnit.SECONDS))
+            assertTrue(closing.get(2, TimeUnit.SECONDS))
+
+            assertEquals(
+                listOf("open:REALTIME:41", "dispatch:41:tap", "revoke:REALTIME:41", "cleanup:41"),
+                bridge.events.toList(),
+            )
+            assertFalse(session.isActive())
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, session.dispatch(InputGesture.Tap(50, 60)).get(1, TimeUnit.SECONDS))
+            assertEquals("late action never reaches bridge", 4, bridge.events.size)
+        } finally {
+            channel.close()
+        }
+    }
+
+    @Test
+    fun `unknown dispatch revokes and locks without retrying`() {
+        val bridge = RecordingBridge().apply { nextDispatchReceipt = DispatchReceipt.UNKNOWN }
+        val channel = MainInputChannel(bridge = bridge, batchIds = { 7L })
+        try {
+            val session = channel.open(InputTask.PATHING)!!
+            val first = session.dispatch(InputGesture.Tap(1, 2)).get(2, TimeUnit.SECONDS)
+            assertEquals(DispatchReceipt.UNKNOWN, first)
+            waitUntil { "cleanup:7" in bridge.events }
+            assertEquals(
+                listOf("open:PATHING:7", "dispatch:7:tap", "unknown:7", "cleanup:7"),
+                bridge.events.toList(),
+            )
+            assertEquals("unknown outcome is never replayed", 1, bridge.events.count { it.startsWith("dispatch:") })
+            assertNull("locked authority rejects a fresh batch", channel.open(InputTask.PATHING))
+        } finally {
+            channel.close()
+        }
+    }
+
+    @Test
+    fun `task switch revokes cleans old batch before opening replacement`() {
+        val bridge = RecordingBridge()
+        var nextBatch = 50L
+        val channel = MainInputChannel(bridge = bridge, batchIds = { nextBatch++ })
+        try {
+            val realtime = channel.open(InputTask.REALTIME)!!
+            val pathing = channel.open(InputTask.PATHING)!!
+            assertFalse(realtime.isActive())
+            assertTrue(pathing.isActive())
+            assertEquals(
+                listOf("open:REALTIME:50", "revoke:REALTIME:50", "cleanup:50", "open:PATHING:51"),
+                bridge.events.toList(),
+            )
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, realtime.dispatch(InputGesture.Tap(1, 1)).get(1, TimeUnit.SECONDS))
+            assertEquals(DispatchReceipt.ACCEPTED, pathing.dispatch(InputGesture.Tap(2, 2)).get(2, TimeUnit.SECONDS))
+        } finally {
+            channel.close()
+        }
+    }
+
+    @Test
+    fun `bridge exception during dispatch becomes unknown without retry`() {
+        val bridge = RecordingBridge().apply { throwOnDispatch = true }
+        val channel = MainInputChannel(bridge = bridge, batchIds = { 8L })
+        try {
+            val session = channel.open(InputTask.REALTIME)!!
+            assertEquals(
+                DispatchReceipt.UNKNOWN,
+                session.dispatch(InputGesture.Tap(1, 2)).get(2, TimeUnit.SECONDS),
+            )
+            waitUntil { bridge.events.contains("cleanup:8") }
+            assertEquals(
+                listOf("open:REALTIME:8", "dispatch:8:tap", "unknown:8", "cleanup:8"),
+                bridge.events.toList(),
+            )
+            assertEquals(1, bridge.events.count { it.startsWith("dispatch:") })
+        } finally {
+            channel.close()
+        }
+    }
+
+    @Test
+    fun `timed out permit grant is revoked and cannot become active later`() {
+        val bridge = RecordingBridge()
+        val gate = CountDownLatch(1)
+        bridge.openGate = gate
+        bridge.openEntered = CountDownLatch(1)
+        var nextBatch = 99L
+        val channel = MainInputChannel(bridge = bridge, batchIds = { nextBatch++ })
+        try {
+            assertNull(channel.open(InputTask.REALTIME, timeoutMs = 50L))
+            assertTrue(bridge.openEntered.await(1, TimeUnit.SECONDS))
+            bridge.openGate = null
+            gate.countDown()
+            waitUntil { bridge.events.contains("revoke:REALTIME:99") }
+            val fresh = channel.open(InputTask.REALTIME)
+            assertNotNull(fresh)
+            assertEquals(100L, fresh!!.permit.batchId)
+        } finally {
+            gate.countDown()
+            channel.close()
+        }
+    }
+
+    @Test
+    fun `cleanup stays idempotent after revoke and never revives the batch`() {
+        val bridge = RecordingBridge()
+        val channel = MainInputChannel(bridge = bridge, batchIds = { 61L })
+        try {
+            val session = channel.open(InputTask.PATHING)!!
+            assertTrue(session.cancelAndWait())
+            val afterClose = bridge.events.toList()
+            assertTrue(session.cleanupAndWait())
+            assertEquals(afterClose, bridge.events.toList())
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, session.dispatch(InputGesture.Tap(1, 1)).get())
+        } finally {
+            channel.close()
+        }
+    }
+
+    @Test
+    fun `task switch waits for old unknown dispatch and does not open replacement`() {
+        val bridge = RecordingBridge()
+        val gate = CountDownLatch(1)
+        bridge.dispatchGate = gate
+        bridge.dispatchEntered = CountDownLatch(1)
+        bridge.nextDispatchReceipt = DispatchReceipt.UNKNOWN
+        var nextBatch = 70L
+        val channel = MainInputChannel(bridge = bridge, batchIds = { nextBatch++ })
+        try {
+            val old = channel.open(InputTask.REALTIME)!!
+            val first = old.dispatch(InputGesture.Tap(1, 1))
+            assertTrue(bridge.dispatchEntered.await(1, TimeUnit.SECONDS))
+            val replacement = CompletableFuture<InputSession?>()
+            Thread({ replacement.complete(channel.open(InputTask.PATHING)) }, "TaskSwitchTest").start()
+            waitUntil { bridge.events.contains("revoke:REALTIME:70") }
+            gate.countDown()
+            assertEquals(DispatchReceipt.UNKNOWN, first.get(2, TimeUnit.SECONDS))
+            assertNull(replacement.get(2, TimeUnit.SECONDS))
+            assertTrue(bridge.events.contains("unknown:70"))
+            assertEquals("replacement never receives a dispatch", 1, bridge.events.count { it.startsWith("dispatch:") })
+        } finally {
+            gate.countDown()
+            channel.close()
+        }
+    }
+
+    private fun waitUntil(condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (!condition()) {
+            check(System.nanoTime() < deadline) { "condition not met in time" }
+            Thread.sleep(5)
+        }
+    }
+}

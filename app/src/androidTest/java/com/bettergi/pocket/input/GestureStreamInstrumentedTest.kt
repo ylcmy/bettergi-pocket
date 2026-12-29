@@ -12,6 +12,8 @@ import org.junit.runner.RunWith
 /** 需要已连接无障碍；真实经过系统输入派发，40 次点击必须全部送达测试界面。 */
 @RunWith(AndroidJUnit4::class)
 class GestureStreamInstrumentedTest {
+    private lateinit var permit: InputPermit
+
     private fun connectAndConfirmIdle() {
         InputAccessibilityService.attach(InstrumentationRegistry.getInstrumentation().targetContext)
         val connectedDeadline = SystemClock.uptimeMillis() + 5000L
@@ -24,8 +26,18 @@ class GestureStreamInstrumentedTest {
         }
         assertTrue("已连接时应能显式调用恢复入口", InputAccessibilityService.recoverInput())
         assertFalse(InputAccessibilityService.inputRecoveryState().required)
-        assertTrue(InputAccessibilityService.releaseAllTouchesAndWait(3000L))
+        val grant = InputAccessibilityService.openPermit(
+            InputTask.PATHING,
+            SystemClock.elapsedRealtimeNanos(),
+        )
+        assertTrue(grant.reason ?: "无法取得输入许可", grant.permit != null)
+        permit = grant.permit!!
     }
+
+    private fun accepted(receipt: DispatchReceipt): Boolean = receipt == DispatchReceipt.ACCEPTED
+
+    private fun releaseAll(): Boolean =
+        InputAccessibilityService.releaseBatchAndWait(permit.batch, 3000L)
 
     @Test
     fun sustainedMovementAndRepeatedClicksDeliverEveryTouchAndReleaseAll() {
@@ -33,24 +45,25 @@ class GestureStreamInstrumentedTest {
         ActivityScenario.launch(GestureProbeActivity::class.java).use { scenario ->
             SystemClock.sleep(500)
             try {
-                assertTrue(InputAccessibilityService.padHold(200, 500))
+                assertTrue(accepted(InputAccessibilityService.padHold(permit, 200, 500)))
                 SystemClock.sleep(100)
-                assertTrue(InputAccessibilityService.dragBegin(600, 500))
+                assertTrue(accepted(InputAccessibilityService.dragBegin(permit, 600, 500)))
                 SystemClock.sleep(100)
                 repeat(40) { index ->
-                    assertTrue(InputAccessibilityService.tap(900, 500, 25L))
+                    assertTrue(accepted(InputAccessibilityService.tap(permit, 900, 500, 25L)))
                     SystemClock.sleep(100)
-                    assertTrue(InputAccessibilityService.dragStep(600 + index % 2 * 4, 500, 30L))
+                    assertTrue(accepted(InputAccessibilityService.dragStep(permit, 600 + index % 2 * 4, 500, 30L)))
                     SystemClock.sleep(100)
                     if (index % 5 == 4) {
-                        assertTrue(InputAccessibilityService.dragEnd())
+                        assertTrue(accepted(InputAccessibilityService.dragEnd(permit)))
                         SystemClock.sleep(80)
-                        assertTrue(InputAccessibilityService.dragBegin(600, 500))
+                        assertTrue(accepted(InputAccessibilityService.dragBegin(permit, 600, 500)))
                         SystemClock.sleep(80)
                     }
                 }
             } finally {
-                assertTrue("测试结束必须实际抬手", InputAccessibilityService.releaseAllTouchesAndWait(3000L))
+                assertTrue("测试结束必须实际抬手", releaseAll())
+                InputAccessibilityService.revokePermit(permit)
             }
             SystemClock.sleep(200)
             scenario.onActivity {
@@ -68,9 +81,9 @@ class GestureStreamInstrumentedTest {
             SystemClock.sleep(500)
             var taps = 0
             try {
-                assertTrue(InputAccessibilityService.padHold(200, 500))
+                assertTrue(accepted(InputAccessibilityService.padHold(permit, 200, 500)))
                 SystemClock.sleep(100)
-                assertTrue(InputAccessibilityService.dragBegin(600, 500))
+                assertTrue(accepted(InputAccessibilityService.dragBegin(permit, 600, 500)))
                 SystemClock.sleep(100)
                 repeat(24) { index ->
                     val turnX = 600 + when (index % 4) {
@@ -78,32 +91,33 @@ class GestureStreamInstrumentedTest {
                         3 -> -4
                         else -> 0
                     }
-                    assertTrue(InputAccessibilityService.dragStep(turnX, 500, 25L))
+                    assertTrue(accepted(InputAccessibilityService.dragStep(permit, turnX, 500, 25L)))
                     SystemClock.sleep(80)
-                    assertTrue(InputAccessibilityService.tap(900, 500, 25L))
+                    assertTrue(accepted(InputAccessibilityService.tap(permit, 900, 500, 25L)))
                     taps += 1
                     SystemClock.sleep(80)
                     if (index % 3 == 0) {
-                        assertTrue(InputAccessibilityService.padRelease())
-                        assertTrue(InputAccessibilityService.padHold(210 + index % 2 * 4, 500))
+                        assertTrue(accepted(InputAccessibilityService.padRelease(permit)))
+                        assertTrue(accepted(InputAccessibilityService.padHold(permit, 210 + index % 2 * 4, 500)))
                         SystemClock.sleep(100)
                     }
                 }
-                assertTrue(InputAccessibilityService.releaseAllTouchesAndWait(3000L))
+                assertTrue(releaseAll())
                 SystemClock.sleep(100)
-                assertTrue(InputAccessibilityService.padHold(200, 500))
+                assertTrue(accepted(InputAccessibilityService.padHold(permit, 200, 500)))
                 SystemClock.sleep(100)
-                assertTrue(InputAccessibilityService.dragBegin(600, 500))
+                assertTrue(accepted(InputAccessibilityService.dragBegin(permit, 600, 500)))
                 SystemClock.sleep(100)
                 repeat(6) { index ->
-                    assertTrue(InputAccessibilityService.tap(900, 500, 25L))
+                    assertTrue(accepted(InputAccessibilityService.tap(permit, 900, 500, 25L)))
                     taps += 1
                     SystemClock.sleep(80)
-                    assertTrue(InputAccessibilityService.dragStep(600 + index % 2 * 3, 500, 25L))
+                    assertTrue(accepted(InputAccessibilityService.dragStep(permit, 600 + index % 2 * 3, 500, 25L)))
                     SystemClock.sleep(80)
                 }
             } finally {
-                assertTrue("测试结束必须实际抬手", InputAccessibilityService.releaseAllTouchesAndWait(3000L))
+                assertTrue("测试结束必须实际抬手", releaseAll())
+                InputAccessibilityService.revokePermit(permit)
             }
             SystemClock.sleep(250)
             scenario.onActivity {
