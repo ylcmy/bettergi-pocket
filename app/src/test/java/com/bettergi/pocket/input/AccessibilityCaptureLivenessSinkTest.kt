@@ -8,38 +8,105 @@ import org.junit.Test
 
 class AccessibilityCaptureLivenessSinkTest {
     @Test
-    fun `bridge failure stops deliveries and reports loss once until reset`() {
+    fun `transient rpc failure does not suppress the next liveness frame`() {
         val attempted = ArrayList<CaptureLivenessEvent>()
-        var failures = 0
+        val results = ArrayDeque(
+            listOf(
+                CaptureLivenessDelivery.RETRYABLE_FAILURE,
+                CaptureLivenessDelivery.DELIVERED,
+            ),
+        )
+        var losses = 0
         val sink = AccessibilityCaptureLivenessSink(
             deliver = { event ->
                 attempted += event
-                false
+                results.removeFirst()
             },
-            onBridgeLost = { failures += 1 },
+            onBridgeLost = { losses += 1 },
         )
 
         sink.onEvent(CaptureLivenessEvent.SessionStarted(CaptureSessionInfo(1L, 100, 200, 10L)))
         sink.onEvent(CaptureLivenessEvent.Frame(CaptureFrameMetadata(1L, 1L, 20L, 100, 200)))
 
-        assertEquals(1, attempted.size)
-        assertEquals(1, failures)
-        sink.reset()
-        sink.onEvent(CaptureLivenessEvent.Frame(CaptureFrameMetadata(1L, 2L, 30L, 100, 200)))
         assertEquals(2, attempted.size)
-        assertEquals(2, failures)
+        assertEquals(0, losses)
     }
 
     @Test
-    fun `bridge exception is treated as connection loss`() {
-        var failures = 0
+    fun `connection loss is reported once and a successful frame restores delivery`() {
+        val attempted = ArrayList<CaptureLivenessEvent>()
+        val results = ArrayDeque(
+            listOf(
+                CaptureLivenessDelivery.CONNECTION_LOST,
+                CaptureLivenessDelivery.CONNECTION_LOST,
+                CaptureLivenessDelivery.DELIVERED,
+                CaptureLivenessDelivery.CONNECTION_LOST,
+            ),
+        )
+        val lossCounts = ArrayList<Int>()
+        var losses = 0
         val sink = AccessibilityCaptureLivenessSink(
-            deliver = { error("binder died") },
-            onBridgeLost = { failures += 1 },
+            deliver = { event ->
+                attempted += event
+                results.removeFirst()
+            },
+            onBridgeLost = { lossCounts += ++losses },
         )
 
         sink.onEvent(CaptureLivenessEvent.SessionStarted(CaptureSessionInfo(1L, 100, 200, 10L)))
+        assertEquals(listOf(1), lossCounts)
+        sink.onEvent(CaptureLivenessEvent.Frame(CaptureFrameMetadata(1L, 1L, 20L, 100, 200)))
+        assertEquals("still-lost attempts must not repeat the loss callback", listOf(1), lossCounts)
+        sink.onEvent(CaptureLivenessEvent.Frame(CaptureFrameMetadata(1L, 2L, 30L, 100, 200)))
+        sink.onEvent(CaptureLivenessEvent.Frame(CaptureFrameMetadata(1L, 3L, 40L, 100, 200)))
 
-        assertEquals(1, failures)
+        assertEquals(4, attempted.size)
+        assertEquals(listOf(1, 2), lossCounts)
+    }
+
+    @Test
+    fun `delivery exception is retryable and the next frame can recover`() {
+        var failOnce = true
+        var attempts = 0
+        var losses = 0
+        val sink = AccessibilityCaptureLivenessSink(
+            deliver = {
+                attempts += 1
+                if (failOnce) {
+                    failOnce = false
+                    error("transient binder failure")
+                }
+                CaptureLivenessDelivery.DELIVERED
+            },
+            onBridgeLost = { losses += 1 },
+        )
+
+        sink.onEvent(CaptureLivenessEvent.SessionStarted(CaptureSessionInfo(1L, 100, 200, 10L)))
+        sink.onEvent(CaptureLivenessEvent.Frame(CaptureFrameMetadata(1L, 1L, 20L, 100, 200)))
+
+        assertEquals(2, attempts)
+        assertEquals(0, losses)
+    }
+
+    @Test
+    fun `reset allows a fresh loss notification after forced reconnect handling`() {
+        var attempts = 0
+        var losses = 0
+        val sink = AccessibilityCaptureLivenessSink(
+            deliver = {
+                attempts += 1
+                CaptureLivenessDelivery.CONNECTION_LOST
+            },
+            onBridgeLost = { losses += 1 },
+        )
+
+        sink.onEvent(CaptureLivenessEvent.SessionStarted(CaptureSessionInfo(1L, 100, 200, 10L)))
+        sink.onEvent(CaptureLivenessEvent.Frame(CaptureFrameMetadata(1L, 1L, 20L, 100, 200)))
+        assertEquals(1, losses)
+        sink.reset()
+        sink.onEvent(CaptureLivenessEvent.Frame(CaptureFrameMetadata(1L, 2L, 30L, 100, 200)))
+
+        assertEquals(3, attempts)
+        assertEquals(2, losses)
     }
 }

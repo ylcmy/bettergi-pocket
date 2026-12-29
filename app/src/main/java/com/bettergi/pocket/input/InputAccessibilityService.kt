@@ -7,8 +7,10 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.DeadObjectException
 import android.os.Handler
 import android.os.Looper
+import android.os.RemoteException
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
@@ -442,6 +444,10 @@ class InputAccessibilityService : AccessibilityService() {
         }
 
         fun sendCaptureLivenessEvent(event: CaptureLivenessEvent): Boolean {
+            return deliverCaptureLivenessEvent(event) == CaptureLivenessDelivery.DELIVERED
+        }
+
+        internal fun deliverCaptureLivenessEvent(event: CaptureLivenessEvent): CaptureLivenessDelivery {
             val service = instance
             if (service != null) {
                 when (event) {
@@ -452,7 +458,7 @@ class InputAccessibilityService : AccessibilityService() {
                     is CaptureLivenessEvent.SessionStopped ->
                         service.onCaptureSessionStopped(event.sessionId)
                 }
-                return true
+                return CaptureLivenessDelivery.DELIVERED
             }
             val method = when (event) {
                 is CaptureLivenessEvent.SessionStarted -> METHOD_CAPTURE_SESSION
@@ -479,8 +485,23 @@ class InputAccessibilityService : AccessibilityService() {
                     putLong(KEY_CAPTURE_STOPPED_MS, event.stoppedElapsedMs)
                 }
             }
-            val result = remoteCall(method, extras)
-            return result?.getBoolean(KEY_OK, false) == true
+            val ctx = appContext ?: return CaptureLivenessDelivery.CONNECTION_LOST
+            val result = try {
+                ctx.contentResolver.call(bridgeUri(ctx), method, null, extras)
+            } catch (_: DeadObjectException) {
+                return CaptureLivenessDelivery.CONNECTION_LOST
+            } catch (_: RemoteException) {
+                return CaptureLivenessDelivery.CONNECTION_LOST
+            } catch (_: SecurityException) {
+                return CaptureLivenessDelivery.CONNECTION_LOST
+            } catch (_: Exception) {
+                return CaptureLivenessDelivery.RETRYABLE_FAILURE
+            }
+            return if (result?.getBoolean(KEY_OK, false) == true) {
+                CaptureLivenessDelivery.DELIVERED
+            } else {
+                CaptureLivenessDelivery.CONNECTION_LOST
+            }
         }
 
         fun click(permit: InputPermit, x: Int, y: Int, durationMs: Long = 50L): DispatchReceipt {
