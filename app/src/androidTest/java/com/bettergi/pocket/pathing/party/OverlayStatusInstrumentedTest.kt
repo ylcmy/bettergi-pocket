@@ -114,6 +114,7 @@ class OverlayStatusInstrumentedTest {
         val prefs = c.getSharedPreferences("overlay_window", Context.MODE_PRIVATE)
         val backup = prefs.all.toMap()
         var recoveryRequired = true
+        var reconnected = false
         var health = AccessibilityServiceHealth.State.DISCONNECTED
         var recoverCalls = 0
         var recheckCalls = 0
@@ -128,7 +129,7 @@ class OverlayStatusInstrumentedTest {
                     c,
                     TriggerSettingsRepository(c),
                     inputRecoveryState = {
-                        InputRecoveryState(recoveryRequired, "等待抬手超时")
+                        InputRecoveryState(recoveryRequired, "等待抬手超时", reconnected)
                     },
                     accessibilityHealth = { health },
                     recoverInput = {
@@ -162,6 +163,13 @@ class OverlayStatusInstrumentedTest {
                 assertEquals("去连接", action.text.toString())
                 assertEquals("需人工恢复", root().findViewById<TextView>(R.id.overlay_status_text).text.toString())
                 health = AccessibilityServiceHealth.State.CONNECTED
+                controller!!.setPathingStatus("")
+            }
+            instrumentation.waitForIdleSync()
+            instrumentation.runOnMainSync {
+                val action = root().findViewById<TextView>(R.id.overlay_warning_action)
+                assertEquals("去连接", action.text.toString())
+                reconnected = true
                 controller!!.setPathingStatus("")
             }
             instrumentation.waitForIdleSync()

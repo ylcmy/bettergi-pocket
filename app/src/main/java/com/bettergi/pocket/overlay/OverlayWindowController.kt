@@ -266,11 +266,8 @@ class OverlayWindowController(
         root.findViewById<TextView>(R.id.overlay_warning_action).setOnClickListener {
             when (warningActionKind) {
                 WarningAction.InputRecovery -> {
-                    if (accessibilityHealth() != AccessibilityServiceHealth.State.CONNECTED) {
-                        InputAccessibilityService.ensureEnabled(
-                            themedContext,
-                            "请重新连接无障碍服务并确认触控正常",
-                        )
+                    if (!inputRecoveryState().reconnected || accessibilityHealth() != AccessibilityServiceHealth.State.CONNECTED) {
+                        InputAccessibilityService.openSettings(themedContext)
                     } else if (recoverInput()) {
                         onInputRecovered?.invoke()
                         refreshStatus()
@@ -845,10 +842,10 @@ class OverlayWindowController(
             null
         }
         val foregroundBlocked = foreground != null && foreground.status != ForegroundStatus.FOREGROUND
+        val blocked = enabled && foregroundBlocked
+        val canRecover = recovery.reconnected && a11yHealth == AccessibilityServiceHealth.State.CONNECTED
         val colorRes = when {
-            recoveryRequired -> R.color.overlay_status_warn
-            a11yDisconnected -> R.color.overlay_status_warn
-            enabled && foregroundBlocked -> R.color.overlay_status_warn
+            recoveryRequired || a11yDisconnected || blocked -> R.color.overlay_status_warn
             talking -> R.color.overlay_status_on
             enabled -> R.color.overlay_status_on
             else -> R.color.overlay_status_off
@@ -863,16 +860,14 @@ class OverlayWindowController(
             a11yUnavailable -> "无障碍异常"
             routeRunning -> progress?.let { "路线 ${it.index}/${it.total}" } ?: "路线执行中"
             readoutRunning -> "坐标显示中"
-            enabled && foregroundBlocked ->
+            blocked ->
                 if (foreground!!.status == ForegroundStatus.BACKGROUND) "游戏在后台" else "前台未知"
             talking -> "对话中"
             enabled -> "共享中"
             else -> "未共享"
         }
         statusText?.setTextColor(ContextCompat.getColor(themedContext, when {
-            recoveryRequired -> R.color.pocket_warning
-            a11yUnavailable -> R.color.pocket_warning
-            enabled && foregroundBlocked -> R.color.pocket_warning
+            recoveryRequired || a11yUnavailable || blocked -> R.color.pocket_warning
             routeRunning || readoutRunning -> R.color.pocket_primary
             talking || enabled -> R.color.pocket_success
             else -> R.color.pocket_text_secondary
@@ -885,12 +880,12 @@ class OverlayWindowController(
                 warningActionKind = WarningAction.InputRecovery
                 val reason = recovery.reason ?: "无法确认触点已松开"
                 warning?.visibility = View.VISIBLE
-                warningText?.text = if (a11yHealth == AccessibilityServiceHealth.State.CONNECTED) {
+                warningText?.text = if (canRecover) {
                     "需要人工恢复：$reason。请确认触控正常后点右侧恢复输入"
                 } else {
                     "触点释放未确认：$reason。请重新连接无障碍服务并确认触控正常"
                 }
-                warningAction?.text = if (a11yHealth == AccessibilityServiceHealth.State.CONNECTED) "恢复输入" else "去连接"
+                warningAction?.text = if (canRecover) "恢复输入" else "去连接"
                 warningAction?.visibility = View.VISIBLE
             }
             a11yUnavailable -> {
@@ -907,7 +902,7 @@ class OverlayWindowController(
                 warningAction?.text = "去开启"
                 warningAction?.visibility = View.VISIBLE
             }
-            enabled && foregroundBlocked -> {
+            blocked -> {
                 val state = foreground!!
                 val canGuideUsage = state.status == ForegroundStatus.UNKNOWN &&
                     state.reasonCode == ForegroundReason.PACKAGE_EVIDENCE_MISSING &&

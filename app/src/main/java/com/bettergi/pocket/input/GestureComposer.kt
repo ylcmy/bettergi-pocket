@@ -50,7 +50,10 @@ internal class GestureComposer(
         realtimeActionGuard: ((RealtimeActionEnvelope) -> Boolean)? = null,
     ) : this(handler, service::dispatchGesture, safety, permits, captureHoldGate, realtimeActionGuard)
 
-    private var safetyEpoch = safety.currentEpoch()
+    private val connectedSafety = safety.snapshot()
+    private var safetyEpoch = connectedSafety.epoch
+    val reconnectedAfterLock: Boolean
+        get() = connectedSafety.manualRecoveryRequired && safetyEpoch == connectedSafety.epoch
 
     private class Finger(
         val id: String,
@@ -278,6 +281,7 @@ internal class GestureComposer(
         if (closed) return@runSync false
         if (!safety.snapshot().manualRecoveryRequired) return@runSync true
         permits.revokeActive()
+        if (!reconnectedAfterLock) return@runSync false
         val nextEpoch = safety.recover(safetyEpoch) ?: return@runSync false
         safetyEpoch = nextEpoch
         generation += 1
@@ -304,10 +308,8 @@ internal class GestureComposer(
                 val remaining = deadline - SystemClock.elapsedRealtime()
                 if (remaining <= 0L) {
                     lockInput("等待抬手超时")
-                    val timedOut = Runnable {
-                        if (releaseWaiters.contains(waiter)) finishRelease(false)
-                    }
-                    if (!handler.post(timedOut)) waiter.complete(false)
+                    // 等待者超时不终止原批次清理，在途笔画完成后仍须原地抬手。
+                    handler.post { releaseWaiters.remove(waiter) }
                     return false
                 }
                 try {
@@ -685,21 +687,25 @@ internal class GestureComposer(
         return true
     }
 
+    private fun prepareRejectedTouchesForLift() {
+        fingers.values.forEach { finger ->
+            if (finger.stroke != null) {
+                finger.lift = true
+                finger.x = finger.endX
+                finger.y = finger.endY
+                finger.segmentMs = LIFT_MS
+            }
+        }
+        fingers.values.removeAll { it.stroke == null }
+    }
+
     private fun rejectDispatch(releasingReason: String, inputReason: String): Boolean {
         dispatching = false
         val hasUnclearedTouch = fingers.values.any { it.stroke != null }
         if (releasing || hasUnclearedTouch) {
             val reason = if (releasing) releasingReason else inputReason
             lockInput(reason)
-            fingers.values.forEach { finger ->
-                if (finger.stroke != null) {
-                    finger.lift = true
-                    finger.x = finger.endX
-                    finger.y = finger.endY
-                    finger.segmentMs = LIFT_MS
-                }
-            }
-            fingers.values.removeAll { it.stroke == null }
+            prepareRejectedTouchesForLift()
             if (releasing) finishRelease(false)
         } else {
             fingers.values.removeAll { it.stroke == null }
@@ -799,15 +805,7 @@ internal class GestureComposer(
             if (!attempt.reachedSystem) return rejectAuthorization()
             dispatching = false
             cancelQueuedAuthorized()
-            fingers.values.forEach { finger ->
-                if (finger.stroke != null) {
-                    finger.lift = true
-                    finger.x = finger.endX
-                    finger.y = finger.endY
-                    finger.segmentMs = LIFT_MS
-                }
-            }
-            fingers.values.removeAll { it.stroke == null }
+            prepareRejectedTouchesForLift()
             lockInput("预算重建被拒绝")
             if (releasing) finishRelease(false)
             refreshCaptureHoldState()
@@ -822,11 +820,6 @@ internal class GestureComposer(
     ) {
         if (gen != generation || !dispatching) return
         dispatching = false
-        if (closed) {
-            if (lifted.isNotEmpty()) safety.recordRelease(safetyEpoch, true)
-            refreshCaptureHoldState()
-            return
-        }
         lifted.forEach { (finger, stroke) ->
             if (fingers[finger.id] === finger && finger.stroke === stroke) fingers.remove(finger.id)
         }
@@ -835,7 +828,7 @@ internal class GestureComposer(
             refreshCaptureHoldState()
             return
         }
-        if (releaseFailed || safety.snapshot().manualRecoveryRequired) {
+        if (closed || releaseFailed || safety.snapshot().manualRecoveryRequired) {
             cancelQueuedAuthorized()
             if (lifted.isNotEmpty() && fingers.isEmpty()) safety.recordRelease(safetyEpoch, true)
             refreshCaptureHoldState()

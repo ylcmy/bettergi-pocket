@@ -39,7 +39,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-data class InputRecoveryState(val required: Boolean, val reason: String?)
+data class InputRecoveryState(val required: Boolean, val reason: String?, val reconnected: Boolean = false)
 data class InputReadiness(val ready: Boolean, val reason: String? = null)
 
 class InputAccessibilityService : AccessibilityService() {
@@ -539,6 +539,7 @@ class InputAccessibilityService : AccessibilityService() {
         private const val KEY_READY = "ready"
         private const val KEY_DEBUG_CAPTURE = "debug_capture"
         private const val KEY_RECOVERY_REQUIRED = "recovery_required"
+        private const val KEY_RECONNECTED = "reconnected"
         private const val KEY_RECOVERY_REASON = "recovery_reason"
         private const val KEY_X = "x"
         private const val KEY_Y = "y"
@@ -619,13 +620,14 @@ class InputAccessibilityService : AccessibilityService() {
         fun inputRecoveryState(): InputRecoveryState {
             if (instance != null) {
                 val snapshot = touchSafety.snapshot()
-                return InputRecoveryState(snapshot.manualRecoveryRequired, snapshot.reason)
+                return InputRecoveryState(snapshot.manualRecoveryRequired, snapshot.reason, instance?.composer?.reconnectedAfterLock == true)
             }
             val status = remoteStatus()
             if (status != null) {
                 return InputRecoveryState(
                     required = status.getBoolean(KEY_RECOVERY_REQUIRED, false),
                     reason = status.getString(KEY_RECOVERY_REASON),
+                    reconnected = status.getBoolean(KEY_RECONNECTED),
                 )
             }
             val snapshot = touchSafety.snapshot()
@@ -976,6 +978,7 @@ class InputAccessibilityService : AccessibilityService() {
                     putLong(KEY_CAPTURE_LAST_ARRIVAL_MS, capture.lastArrivalElapsedMs ?: 0L)
                     putBoolean(KEY_RECOVERY_REQUIRED, safety.manualRecoveryRequired)
                     putString(KEY_RECOVERY_REASON, safety.reason)
+                    putBoolean(KEY_RECONNECTED, instance?.composer?.reconnectedAfterLock == true)
                 }
                 METHOD_INPUT_READINESS -> {
                     val service = instance

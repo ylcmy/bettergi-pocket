@@ -49,18 +49,23 @@ class GestureReleaseInstrumentedTest {
         val pending = ArrayDeque<Dispatch>()
         var accept = true
         var failure: RuntimeException? = null
-        val composer = onMain {
-            GestureComposer(Handler(Looper.getMainLooper()), { gesture, callback, _ ->
+        var composer = onMain { newComposer() }
+        private fun newComposer() = GestureComposer(Handler(Looper.getMainLooper()), { gesture, callback, _ ->
                 failure?.let { throw it }
                 if (accept) pending.addLast(Dispatch(gesture, callback!!))
                 accept
-            }, safety, authority, captureHoldGate)
-        }
+        }, safety, authority, captureHoldGate)
 
         private val connection = authority.connect()
         var permit = authority.open(InputTask.DEBUG, 100L).permit ?: InputPermit(connection, 100L, InputTask.DEBUG)
 
         fun recover() {
+            if (!composer.reconnectedAfterLock) {
+                assertFalse(composer.recoverInput())
+                composer.onConnectionLost()
+                authority.connect()
+                composer = newComposer()
+            }
             assertTrue(composer.recoverInput())
             permit = authority.open(InputTask.DEBUG, 101L).permit!!
         }
@@ -628,6 +633,36 @@ class GestureReleaseInstrumentedTest {
     }
 
     @Test
+    fun disconnectedPartialLiftCannotConfirmRemainingView() {
+        val h = Harness()
+        assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(h.permit, 100, 100))
+        h.finish()
+        assertEquals(DispatchReceipt.ACCEPTED, h.composer.dragBegin(h.permit, 400, 400))
+        h.finish()
+        assertEquals(DispatchReceipt.ACCEPTED, h.composer.padRelease(h.permit))
+        onMain { h.composer.onConnectionLost() }
+        h.finish()
+        assertFalse(h.composer.releaseConfirmed())
+        assertTrue(h.composer.manualRecoveryRequired())
+    }
+
+    @Test
+    fun timedOutStopStillLiftsOriginalHoldWithoutUnlocking() {
+        val h = Harness()
+        assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(h.permit, 100, 100))
+        h.authority.revoke(h.permit)
+        assertFalse(h.release(60).get(1, TimeUnit.SECONDS))
+        instrumentation.waitForIdleSync()
+        h.finish()
+        assertEquals(1, h.pending.size)
+        assertFalse(h.pending.first().gesture.getStroke(0).willContinue())
+        h.finish()
+        assertTrue(h.composer.releaseConfirmed())
+        assertTrue(h.composer.manualRecoveryRequired())
+        assertTrue(h.pending.isEmpty())
+    }
+
+    @Test
     fun timeoutStaysLockedAfterLateLiftUntilExplicitRecovery() {
         val h = Harness()
         onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(h.permit, 100, 100)) }
@@ -707,7 +742,7 @@ class GestureReleaseInstrumentedTest {
     fun recoveryAfterExternalLockDoesNotReviveTheProbeBatch() {
         val h = Harness()
         assertTrue(h.safety.forceRecovery("外部锁定"))
-        assertTrue(h.composer.recoverInput())
+        assertFalse(h.composer.recoverInput())
         assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 100, 200, 30))
         assertTrue(h.pending.isEmpty())
     }
