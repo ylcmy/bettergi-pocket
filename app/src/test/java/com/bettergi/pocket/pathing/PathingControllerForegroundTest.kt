@@ -27,6 +27,17 @@ import org.junit.Test
 
 class PathingControllerForegroundTest {
     @Test
+    fun `preflight offers recovery only after a new accessibility connection`() {
+        val locked = InputRecoveryState(true, "等待抬手超时")
+        val before = controller(recovery = locked).preflight()
+        assertEquals(PathingPreflight.Action.Accessibility, before.action)
+        assertTrue(before.reason!!.contains("重新连接"))
+        val after = controller(recovery = locked.copy(reconnected = true)).preflight()
+        assertEquals(PathingPreflight.Action.InputRecovery, after.action)
+        assertTrue(after.reason!!.contains("确认触控正常"))
+    }
+
+    @Test
     fun `preflight refuses unknown foreground with reason and optional usage guidance`() {
         val controller = controller(
             foreground = ForegroundState(
@@ -165,6 +176,7 @@ class PathingControllerForegroundTest {
         foregroundProvider: () -> ForegroundState = { foreground },
         usageAccess: Boolean = true,
         readiness: String? = null,
+        recovery: InputRecoveryState = InputRecoveryState(false, null),
         inputChannel: MainInputChannel = MainInputChannel(
             bridge = RecordingBridge(),
             batchIds = { 1L },
@@ -210,7 +222,7 @@ class PathingControllerForegroundTest {
             usageAccessGranted = { usageAccess },
             inputReadiness = { readiness },
             accessibilityConnected = { true },
-            inputRecoveryState = { InputRecoveryState(false, null) },
+            inputRecoveryState = { recovery },
             sdkInt = { 30 },
         )
     }

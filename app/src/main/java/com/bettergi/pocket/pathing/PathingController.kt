@@ -236,10 +236,12 @@ class PathingController(
         if (!accessibilityConnected()) return refused("无障碍未连接", PathingPreflight.Action.Accessibility)
         val recovery = inputRecoveryState()
         if (recovery.required) {
-            return refused(
-                "触点释放未确认：${recovery.reason ?: "需要人工恢复"}",
-                PathingPreflight.Action.InputRecovery,
-            )
+            val reason = recovery.reason ?: "触点释放未确认"
+            return if (recovery.reconnected) {
+                refused("$reason，请确认触控正常后恢复输入", PathingPreflight.Action.InputRecovery)
+            } else {
+                refused("$reason，请重新连接无障碍服务", PathingPreflight.Action.Accessibility)
+            }
         }
         val size = captureSize() ?: return refused(LocationReadoutChecks.NEED_CAPTURE, PathingPreflight.Action.ScreenShare)
         val foreground = foregroundState?.invoke()

@@ -229,11 +229,11 @@ class TriggerForegroundService : Service() {
             log = { overlayController.log(it) },
             preflight = { pathingController.preflight() },
             fix = { check -> when (check.action) {
-                PathingPreflight.Action.Accessibility -> InputAccessibilityService.ensureEnabled(this)
+                PathingPreflight.Action.Accessibility -> InputAccessibilityService.openSettings(this)
                 PathingPreflight.Action.ScreenShare -> settingsRepository.setScreenShareEnabled(true)
                 PathingPreflight.Action.InputRecovery -> {
                     if (!InputAccessibilityService.recoverInput()) {
-                        InputAccessibilityService.ensureEnabled(this, "请重新连接无障碍服务并确认触控正常")
+                        InputAccessibilityService.openSettings(this)
                     }
                 }
                 PathingPreflight.Action.UsageAccess ->
