@@ -45,7 +45,9 @@ class AccessibilityTouchClient(
     private fun dispatch(gesture: InputGesture): Boolean {
         val receipt = try {
             session.dispatch(gesture).get(RESULT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            session.dispatchUnknown()
+            if (error is InterruptedException) Thread.currentThread().interrupt()
             DispatchReceipt.UNKNOWN
         }
         return receipt == DispatchReceipt.ACCEPTED
