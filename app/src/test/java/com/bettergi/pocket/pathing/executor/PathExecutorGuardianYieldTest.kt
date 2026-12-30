@@ -24,7 +24,6 @@ import com.bettergi.pocket.pathing.party.PathingParty
 import com.bettergi.pocket.pathing.party.VisibleAvatar
 import com.bettergi.pocket.pathing.settings.PathingSettings
 import com.bettergi.pocket.pathing.tp.UnimplementedTeleport
-import com.bettergi.pocket.pathing.vision.MotionStatus
 import com.bettergi.pocket.pathing.vision.PathingVision
 import com.bettergi.pocket.recognition.IntRect
 import com.bettergi.pocket.recognition.IntSize
@@ -161,7 +160,7 @@ class PathExecutorGuardianYieldTest {
     }
 
     private class ScriptVision(private val frames: ScriptedFrames) : PathingVision {
-        override fun motionStatus(frame: Mat): MotionStatus = MotionStatus.Other
+        override val motionAvailable = true
         override fun isInMainUi(frame: Mat): Boolean = frames.state(frame).mainUi
         override fun isInBigMap(frame: Mat): Boolean = false
         override fun closeButton(frame: Mat): Pair<Int, Int>? = null

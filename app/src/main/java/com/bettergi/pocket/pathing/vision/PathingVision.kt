@@ -2,19 +2,30 @@ package com.bettergi.pocket.pathing.vision
 
 import org.opencv.core.Mat
 
+data class MotionEvidence(val matches: Set<MotionStatus>, val transitioning: Boolean)
+
 enum class MotionStatus {
     Unknown,
     Ground,
     Climb,
     Fly,
-    Other,
+    Swim,
 }
 
 /**
  * 手机画面识别。模板还没标定前用 [UnavailablePathingVision]，相关分支不会误触发。
  */
 interface PathingVision {
-    fun motionStatus(frame: Mat): MotionStatus
+    val motionAvailable: Boolean get() = false
+
+    fun motionEvidence(frame: Mat): MotionEvidence? = null
+
+    fun motionStatus(frame: Mat): MotionStatus {
+        if (!motionAvailable || !isInMainUi(frame)) return MotionStatus.Unknown
+        val evidence = motionEvidence(frame) ?: return MotionStatus.Unknown
+        if (evidence.transitioning) return MotionStatus.Unknown
+        return evidence.matches.singleOrNull() ?: MotionStatus.Unknown
+    }
 
     fun isInMainUi(frame: Mat): Boolean
 
@@ -35,7 +46,6 @@ interface PathingVision {
 }
 
 object UnavailablePathingVision : PathingVision {
-    override fun motionStatus(frame: Mat) = MotionStatus.Unknown
     override fun isInMainUi(frame: Mat) = true
     override fun isInBigMap(frame: Mat) = false
     override fun closeButton(frame: Mat) = null

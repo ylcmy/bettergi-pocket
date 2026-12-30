@@ -45,7 +45,7 @@ class PhoneHud(
     private var cachedScale = 1.0
     private val scaled = IdentityHashMap<Mat, Mat>()
 
-    override fun motionStatus(frame: Mat): MotionStatus = MotionStatus.Unknown
+    override val motionAvailable = false // 手机运动状态模板尚未标定。
 
     override fun isInMainUi(frame: Mat): Boolean = hit(frame, paimon, PAIMON_ROI, Threshold.PAIMON) != null
 

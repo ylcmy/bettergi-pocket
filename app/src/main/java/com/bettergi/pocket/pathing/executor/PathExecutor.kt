@@ -276,7 +276,11 @@ class PathExecutor(
         var alignmentFrames = 0
         var walkPrepared = false
         var reviewed: GuardedFrame? = null
+        var motionSession: Long? = null
+        var motionSequence = 0L
+        var previousGround = false
         fun resetAfterYield() {
+            previousGround = false
             previousPosition = null
             history.clear()
             lastRecord = nowMs()
@@ -301,6 +305,20 @@ class PathExecutor(
             try {
                 runtime.delay(0)
                 if (guarded.yielded) resetAfterYield()
+                var confirmedGround = false
+                if (runtime.review != null && waypoint.moveMode == MoveMode.Walk) {
+                    if (screen.sessionId != motionSession) {
+                        motionSession = screen.sessionId
+                        motionSequence = 0L
+                        previousGround = false
+                    }
+                    if (screen.sequence > motionSequence) {
+                        motionSequence = screen.sequence
+                        val ground = vision.motionAvailable && vision.motionStatus(screen.bgr) == MotionStatus.Ground
+                        confirmedGround = previousGround && ground
+                        previousGround = ground
+                    }
+                }
                 if (!walkPrepared) {
                     var yielded = false
                     if (waypoint.moveMode !in listOf(MoveMode.Fly, MoveMode.Climb, MoveMode.Swim)) {
@@ -318,6 +336,7 @@ class PathExecutor(
                     ?: positionAndTime(screen, miniMap, waypoint)
                 position = sample.point
                 extraMs = sample.extraMs
+                if (!sample.reliable) previousGround = false
                 if (guarded.yielded && position.isDefault) {
                     throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
                 }
@@ -391,6 +410,7 @@ class PathExecutor(
                             lastSprintAt = nowMs()
                             offAngleFrames = 0
                             offAngleSince = 0L
+                            previousGround = false
                             position = recoveryPosition(waypoint)
                             if (position.isDefault) throw RetryException("回退后定位失败，停止当前行走")
                             stablePosition = position
@@ -482,8 +502,7 @@ class PathExecutor(
                 }
                 val review = runtime.review
                 if (review != null) {
-                    val eligible = waypoint.moveMode == MoveMode.Walk && sample.reliable &&
-                        vision.motionStatus(screen.bgr) == MotionStatus.Ground
+                    val eligible = confirmedGround && sample.reliable && vision.motionAvailable
                     reviewed = review.afterWalk(runtime, input, screen, PathingSettings.FRAME_INTERVAL_MS, eligible) {
                         groundFix(it, waypoint)
                     }
@@ -732,7 +751,7 @@ class PathExecutor(
 
     /** 复核只读当前帧，禁止复用旧位置或打开大地图兜底。 */
     private fun groundFix(frame: CapturedBgrFrame, waypoint: WaypointForTrack): Point2f? {
-        if (routeGuard.observe(frame.bgr).scene != RouteScene.World ||
+        if (!vision.motionAvailable || routeGuard.observe(frame.bgr).scene != RouteScene.World ||
             vision.motionStatus(frame.bgr) != MotionStatus.Ground) return null
         val miniMap = locator.extract(frame.bgr)
         try {
