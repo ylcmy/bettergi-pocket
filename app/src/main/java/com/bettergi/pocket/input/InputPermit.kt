@@ -75,7 +75,8 @@ internal class InputPermitAuthority(
     ): PermitGrant {
         val connection = connectionId ?: return PermitGrant(reason = "无障碍未连接")
         active?.let { current ->
-            if (current.task == task && current.batchId == batchId) {
+            if (current.batchId == batchId) {
+                if (current.task != task) return PermitGrant(reason = "操作批次已绑定其他任务")
                 if (current.packageName != packageName) return PermitGrant(reason = "操作批次已绑定其他客户端")
                 return if (validate(current) && canGrant()) PermitGrant(current) else PermitGrant(reason = "输入许可条件不满足")
             }

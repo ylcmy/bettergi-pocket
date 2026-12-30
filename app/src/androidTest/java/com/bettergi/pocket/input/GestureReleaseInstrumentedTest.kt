@@ -57,8 +57,24 @@ class GestureReleaseInstrumentedTest {
             }, safety, authority, captureHoldGate)
         }
 
-        init {
-            authority.connect()
+        private val connection = authority.connect()
+        var permit = authority.open(InputTask.DEBUG, 100L).permit ?: InputPermit(connection, 100L, InputTask.DEBUG)
+
+        fun recover() {
+            assertTrue(composer.recoverInput())
+            permit = authority.open(InputTask.DEBUG, 101L).permit!!
+        }
+
+        fun submit(action: () -> DispatchReceipt): FutureTask<DispatchReceipt> {
+            val task = FutureTask(action)
+            val worker = Thread(task).apply { start() }
+            val deadline = SystemClock.uptimeMillis() + 1000
+            while (!task.isDone && worker.state != Thread.State.TIMED_WAITING) {
+                check(SystemClock.uptimeMillis() < deadline)
+                SystemClock.sleep(5)
+            }
+            instrumentation.waitForIdleSync()
+            return task
         }
 
         fun finish(cancel: Boolean = false) {
@@ -73,7 +89,7 @@ class GestureReleaseInstrumentedTest {
         fun release(timeoutMs: Long = 2000L, interrupted: AtomicBoolean? = null): FutureTask<Boolean> {
             val task = FutureTask {
                 if (interrupted != null) Thread.currentThread().interrupt()
-                val ok = composer.releaseAllAndWait(timeoutMs)
+                val ok = composer.releaseBatchAndWait(connection, permit.batchId, timeoutMs)
                 interrupted?.set(Thread.currentThread().isInterrupted)
                 ok
             }
@@ -90,14 +106,12 @@ class GestureReleaseInstrumentedTest {
         }
 
         fun prepareBudgetOverflow() {
-            onMain {
-                assertTrue(composer.padHold(100, 100))
-                assertTrue(composer.dragBegin(400, 400))
-            }
+            assertEquals(DispatchReceipt.ACCEPTED, composer.padHold(permit, 100, 100))
             finish()
+            assertEquals(DispatchReceipt.ACCEPTED, composer.dragBegin(permit, 400, 400))
             finish()
             repeat(6) {
-                onMain { assertTrue(composer.tap(700, 700, 30)) }
+                onMain { assertEquals(DispatchReceipt.ACCEPTED, composer.tap(permit, 700, 700, 30)) }
                 finish()
             }
         }
@@ -106,28 +120,22 @@ class GestureReleaseInstrumentedTest {
     @Test
     fun releasingDuringPointerStreamResetDoesNotReplayHeldInputsOrQueuedClick() {
         val h = Harness()
-        onMain { assertTrue(h.composer.padHold(100, 100)) }
-        h.finish()
-        onMain { assertTrue(h.composer.dragBegin(400, 400)) }
-        h.finish()
-        repeat(6) {
-            onMain { assertTrue(h.composer.tap(700, 700, 30)) }
-            h.finish()
-        }
+        h.prepareBudgetOverflow()
+        val tap = h.submit { h.composer.tap(h.permit, 700, 700, 30) }
         onMain {
-            assertTrue(h.composer.tap(700, 700, 30))
             val lift = h.pending.single().gesture
             assertEquals(2, lift.strokeCount)
             assertFalse(lift.getStroke(0).willContinue())
             assertFalse(lift.getStroke(1).willContinue())
         }
         val release = h.release()
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, tap.get(1, TimeUnit.SECONDS))
         h.finish()
         assertTrue(release.get(1, TimeUnit.SECONDS))
         onMain {
             assertTrue(h.pending.isEmpty())
             assertFalse(h.composer.hasHold())
-            assertTrue(h.composer.tap(800, 800, 30))
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(h.permit, 800, 800, 30))
         }
         h.finish()
     }
@@ -135,16 +143,16 @@ class GestureReleaseInstrumentedTest {
     @Test
     fun repressedPadAlwaysStartsAfterContinuingViewStroke() {
         val h = Harness()
-        onMain { assertTrue(h.composer.padHold(100, 100)) }
+        onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(h.permit, 100, 100)) }
         h.finish()
-        onMain { assertTrue(h.composer.dragBegin(400, 400)) }
+        onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.dragBegin(h.permit, 400, 400)) }
         h.finish()
         onMain {
-            assertTrue(h.composer.padRelease())
-            // 旧 pad 尚未完成抬手，同号新 pad 在 LinkedHashMap 中仍位于 drag 前面。
-            assertTrue(h.composer.padHold(200, 200))
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.padRelease(h.permit))
         }
+        val press = h.submit { h.composer.padHold(h.permit, 200, 200) }
         h.finish()
+        assertEquals(DispatchReceipt.ACCEPTED, press.get(1, TimeUnit.SECONDS))
         onMain {
             val next = h.pending.single().gesture
             assertEquals(2, next.strokeCount)
@@ -166,19 +174,20 @@ class GestureReleaseInstrumentedTest {
     @Test
     fun cancelledOldLiftRejectsPendingSameIdPress() {
         val h = Harness()
-        onMain { assertTrue(h.composer.padHold(100, 100)) }
+        onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(h.permit, 100, 100)) }
         h.finish()
         onMain {
-            assertTrue(h.composer.padRelease())
-            assertTrue(h.composer.padHold(200, 200))
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.padRelease(h.permit))
         }
+        val press = h.submit { h.composer.padHold(h.permit, 200, 200) }
         assertEquals(1, h.pending.size)
         h.finish(cancel = true)
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, press.get(1, TimeUnit.SECONDS))
         instrumentation.waitForIdleSync()
         onMain {
             assertTrue("旧抬手取消后不能自动补发新按下", h.pending.isEmpty())
-            assertFalse(h.composer.padHold(300, 300))
-            assertFalse(h.composer.tap(300, 300, 50))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.padHold(h.permit, 300, 300))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 300, 300, 50))
         }
     }
 
@@ -187,18 +196,18 @@ class GestureReleaseInstrumentedTest {
         val safety = TouchSafetyState()
         val first = Harness(safety)
         onMain {
-            assertTrue(first.composer.padHold(100, 100))
+            assertEquals(DispatchReceipt.ACCEPTED, first.composer.padHold(first.permit, 100, 100))
             first.composer.onConnectionLost()
             assertTrue(first.composer.manualRecoveryRequired())
-            assertFalse(first.composer.tap(200, 200, 50))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, first.composer.tap(first.permit, 200, 200, 50))
         }
         val second = Harness(safety)
         onMain {
             assertTrue("重建对象不能清除锁定", second.composer.manualRecoveryRequired())
-            assertFalse(second.composer.tap(200, 200, 50))
-            assertTrue(second.composer.recoverInput())
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, second.composer.tap(second.permit, 200, 200, 50))
+            second.recover()
             assertFalse(second.composer.manualRecoveryRequired())
-            assertTrue(second.composer.tap(300, 300, 50))
+            assertEquals(DispatchReceipt.ACCEPTED, second.composer.tap(second.permit, 300, 300, 50))
         }
         assertEquals(1, second.pending.size)
         first.finish()
@@ -221,7 +230,7 @@ class GestureReleaseInstrumentedTest {
         onMain { first.composer.onConnectionLost() }
         assertFalse(safety.snapshot().manualRecoveryRequired)
         val second = Harness(safety)
-        onMain { assertTrue(second.composer.tap(200, 200, 50)) }
+        onMain { assertEquals(DispatchReceipt.ACCEPTED, second.composer.tap(second.permit, 200, 200, 50)) }
         second.finish()
         onMain { assertTrue(second.pending.isEmpty()) }
     }
@@ -235,9 +244,9 @@ class GestureReleaseInstrumentedTest {
         onMain {
             assertTrue(h.composer.manualRecoveryRequired())
             assertFalse(h.composer.releaseConfirmed())
-            assertFalse(h.composer.tap(300, 300, 30))
-            assertTrue(h.composer.recoverInput())
-            assertTrue(h.composer.tap(300, 300, 30))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 300, 300, 30))
+            h.recover()
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(h.permit, 300, 300, 30))
         }
         h.finish()
     }
@@ -276,25 +285,24 @@ class GestureReleaseInstrumentedTest {
     @Test
     fun externalCancelOfHeldTouchLocksInputWithoutRebuilding() {
         val h = Harness()
-        onMain {
-            assertTrue(h.composer.padHold(100, 100))
-            assertTrue(h.composer.dragBegin(400, 400))
-        }
+        assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(h.permit, 100, 100))
         h.finish()
-        onMain { assertTrue(h.composer.dragStep(450, 450, 40)) }
+        assertEquals(DispatchReceipt.ACCEPTED, h.composer.dragBegin(h.permit, 400, 400))
+        h.finish()
+        assertEquals(DispatchReceipt.ACCEPTED, h.composer.dragStep(h.permit, 450, 450, 40))
         h.finish(cancel = true)
         instrumentation.waitForIdleSync()
         onMain {
             assertTrue("系统取消不能自动重建持续触点", h.pending.isEmpty())
             assertTrue(h.composer.manualRecoveryRequired())
             assertEquals("手势被系统取消", h.composer.manualRecoveryReason())
-            assertFalse(h.composer.padHold(200, 200))
-            assertFalse(h.composer.tap(300, 300, 50))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.padHold(h.permit, 200, 200))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 300, 300, 50))
         }
         val replacement = Harness(h.safety)
         onMain {
             assertTrue("重建对象不能绕过取消锁定", replacement.composer.manualRecoveryRequired())
-            assertFalse(replacement.composer.tap(300, 300, 50))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, replacement.composer.tap(replacement.permit, 300, 300, 50))
         }
     }
 
@@ -303,15 +311,15 @@ class GestureReleaseInstrumentedTest {
         val h = Harness()
         h.prepareBudgetOverflow()
         onMain { h.accept = false }
-        onMain { assertFalse(h.composer.tap(700, 700, 30)) }
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 700, 700, 30))
         instrumentation.waitForIdleSync()
         onMain {
             assertTrue(h.pending.isEmpty())
             assertTrue(h.composer.hasHold())
             assertTrue(h.composer.manualRecoveryRequired())
             assertEquals("预算重建被拒绝", h.composer.manualRecoveryReason())
-            assertFalse(h.composer.padHold(200, 200))
-            assertFalse(h.composer.tap(800, 800, 30))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.padHold(h.permit, 200, 200))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 800, 800, 30))
             h.accept = true
         }
         val cleanup = h.release()
@@ -323,8 +331,8 @@ class GestureReleaseInstrumentedTest {
         onMain {
             assertFalse(h.composer.hasHold())
             assertTrue(h.composer.manualRecoveryRequired())
-            assertTrue(h.composer.recoverInput())
-            assertTrue(h.composer.tap(800, 800, 30))
+            h.recover()
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(h.permit, 800, 800, 30))
         }
         h.finish()
     }
@@ -333,11 +341,12 @@ class GestureReleaseInstrumentedTest {
     fun cancelledBudgetRebuildLocksInputAndDoesNotResumeHoldsOrTap() {
         val h = Harness()
         h.prepareBudgetOverflow()
-        onMain { assertTrue(h.composer.tap(700, 700, 30)) }
+        val tap = h.submit { h.composer.tap(h.permit, 700, 700, 30) }
         val lift = h.pending.single().gesture
         assertEquals(2, lift.strokeCount)
         for (index in 0..1) assertFalse(lift.getStroke(index).willContinue())
         h.finish(cancel = true)
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, tap.get(1, TimeUnit.SECONDS))
         instrumentation.waitForIdleSync()
         onMain {
             assertTrue(h.pending.isEmpty())
@@ -345,14 +354,14 @@ class GestureReleaseInstrumentedTest {
             assertTrue(h.composer.manualRecoveryRequired())
             assertEquals("预算重建被取消", h.composer.manualRecoveryReason())
             assertFalse(h.composer.releaseConfirmed())
-            assertFalse(h.composer.tap(800, 800, 30))
-            assertFalse(h.composer.padHold(200, 200))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 800, 800, 30))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.padHold(h.permit, 200, 200))
         }
         assertFalse(h.release().get(1, TimeUnit.SECONDS))
         val replacement = Harness(h.safety)
         onMain {
             assertTrue(replacement.composer.manualRecoveryRequired())
-            assertFalse(replacement.composer.tap(800, 800, 30))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, replacement.composer.tap(replacement.permit, 800, 800, 30))
         }
     }
 
@@ -362,7 +371,7 @@ class GestureReleaseInstrumentedTest {
         h.prepareBudgetOverflow()
         var rebuilds = 0
         repeat(12) {
-            onMain { assertTrue(h.composer.tap(700, 700, 30)) }
+            val tap = h.submit { h.composer.tap(h.permit, 700, 700, 30) }
             val next = h.pending.single().gesture
             if (next.strokeCount == 2) {
                 for (index in 0..1) assertFalse(next.getStroke(index).willContinue())
@@ -378,6 +387,7 @@ class GestureReleaseInstrumentedTest {
                 assertEquals(3, next.strokeCount)
                 h.finish()
             }
+            assertEquals(DispatchReceipt.ACCEPTED, tap.get(1, TimeUnit.SECONDS))
         }
         assertTrue("长序列应多次触发预算重建", rebuilds >= 2)
         val release = h.release()
@@ -395,7 +405,7 @@ class GestureReleaseInstrumentedTest {
     @Test
     fun repeatedReleaseRequestsMergeOntoOneLift() {
         val h = Harness()
-        onMain { assertTrue(h.composer.padHold(100, 100)) }
+        onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(h.permit, 100, 100)) }
         val first = h.release()
         val second = h.release()
         assertFalse(first.isDone)
@@ -411,7 +421,7 @@ class GestureReleaseInstrumentedTest {
         onMain {
             assertTrue(h.pending.isEmpty())
             assertFalse(h.composer.hasHold())
-            assertTrue(h.composer.tap(300, 300, 30))
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(h.permit, 300, 300, 30))
         }
         h.finish()
     }
@@ -421,11 +431,11 @@ class GestureReleaseInstrumentedTest {
         val h = Harness()
         onMain {
             h.accept = false
-            assertFalse(h.composer.padHold(100, 100))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.padHold(h.permit, 100, 100))
             assertFalse(h.composer.hasHold())
             assertFalse(h.composer.manualRecoveryRequired())
             h.accept = true
-            assertTrue(h.composer.tap(300, 300, 30))
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(h.permit, 300, 300, 30))
         }
         h.finish()
         onMain { assertTrue(h.pending.isEmpty()) }
@@ -434,14 +444,14 @@ class GestureReleaseInstrumentedTest {
     @Test
     fun throwingDispatchWithHeldTouchLocksInsteadOfCrashing() {
         val h = Harness()
-        onMain { assertTrue(h.composer.padHold(100, 100)) }
+        onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(h.permit, 100, 100)) }
         h.finish()
         onMain {
             h.failure = IllegalStateException("dispatch failed")
-            assertFalse(h.composer.padHold(150, 150))
+            assertEquals(DispatchReceipt.UNKNOWN, h.composer.padHold(h.permit, 150, 150))
             assertTrue(h.composer.manualRecoveryRequired())
-            assertEquals("手势派发被拒绝", h.composer.manualRecoveryReason())
-            assertFalse(h.composer.tap(300, 300, 30))
+            assertEquals("派发结果未知", h.composer.manualRecoveryReason())
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 300, 300, 30))
         }
     }
 
@@ -449,28 +459,28 @@ class GestureReleaseInstrumentedTest {
     fun repressAndReleaseDuringBudgetRebuildResumeOnlyRequestedHolds() {
         val h = Harness()
         h.prepareBudgetOverflow()
-        onMain { assertTrue(h.composer.tap(700, 700, 30)) }
-        assertTrue(h.pending.single().gesture.strokeCount == 2)
-        onMain {
-            assertTrue(h.composer.padRelease())
-            assertTrue(h.composer.padHold(250, 250))
-            assertTrue(h.composer.tap(800, 800, 30))
-        }
+        val tap = h.submit { h.composer.tap(h.permit, 700, 700, 30) }
+        assertEquals(2, h.pending.single().gesture.strokeCount)
+        val lift = h.submit { h.composer.padRelease(h.permit) }
+        val press = h.submit { h.composer.padHold(h.permit, 250, 250) }
         h.finish()
+        assertEquals(DispatchReceipt.ACCEPTED, tap.get(1, TimeUnit.SECONDS))
+        h.finish()
+        assertEquals(DispatchReceipt.ACCEPTED, lift.get(1, TimeUnit.SECONDS))
+        h.finish()
+        assertEquals(DispatchReceipt.ACCEPTED, press.get(1, TimeUnit.SECONDS))
         val resumed = h.pending.single().gesture
-        assertEquals(3, resumed.strokeCount)
+        assertEquals(2, resumed.strokeCount)
         assertTrue(resumed.getStroke(0).willContinue())
         assertTrue(resumed.getStroke(1).willContinue())
-        assertFalse(resumed.getStroke(2).willContinue())
         val bounds = android.graphics.RectF()
         resumed.getStroke(1).path.computeBounds(bounds, true)
         assertEquals(250f, bounds.left)
         h.finish()
-        h.finish()
         val release = h.release()
-        val lift = h.pending.single().gesture
-        assertEquals(2, lift.strokeCount)
-        for (index in 0..1) assertFalse(lift.getStroke(index).willContinue())
+        val cleanup = h.pending.single().gesture
+        assertEquals(2, cleanup.strokeCount)
+        for (index in 0..1) assertFalse(cleanup.getStroke(index).willContinue())
         h.finish()
         assertTrue(release.get(1, TimeUnit.SECONDS))
         onMain { assertFalse(h.composer.hasHold()) }
@@ -480,7 +490,7 @@ class GestureReleaseInstrumentedTest {
     fun pinchDispatchesTwoSynchronizedStrokesAndLiftsBoth() {
         val h = Harness()
         onMain {
-            assertTrue(h.composer.pinch(1000, 700, 200, 600, 400))
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.pinch(h.permit, 1000, 700, 200, 600, 400))
             val gesture = h.pending.single().gesture
             assertEquals(2, gesture.strokeCount)
             for (index in 0..1) {
@@ -508,11 +518,12 @@ class GestureReleaseInstrumentedTest {
     fun queuedPinchKeepsBothFingersInOneGesture() {
         val h = Harness()
         onMain {
-            assertTrue(h.composer.tap(100, 100, 50))
-            assertTrue(h.composer.pinch(1000, 700, 600, 200, 400))
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(h.permit, 100, 100, 50))
             assertEquals(1, h.pending.size)
         }
+        val pinch = h.submit { h.composer.pinch(h.permit, 1000, 700, 600, 200, 400) }
         h.finish()
+        assertEquals(DispatchReceipt.ACCEPTED, pinch.get(1, TimeUnit.SECONDS))
         onMain {
             val gesture = h.pending.single().gesture
             assertEquals(2, gesture.strokeCount)
@@ -527,12 +538,13 @@ class GestureReleaseInstrumentedTest {
     fun waitsForLiftCallbackAndDiscardsQueuedTap() {
         val h = Harness()
         onMain {
-            assertTrue(h.composer.padHold(100, 100))
-            assertTrue(h.composer.tap(200, 200, 50))
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(h.permit, 100, 100))
         }
+        val tap = h.submit { h.composer.tap(h.permit, 200, 200, 50) }
         val release = h.release()
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, tap.get(1, TimeUnit.SECONDS))
         assertFalse(release.isDone)
-        onMain { assertFalse(h.composer.tap(300, 300, 50)) }
+        onMain { assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 300, 300, 50)) }
         h.finish() // 先完成旧按住段，才能续接抬手。
         onMain {
             assertEquals(1, h.pending.size)
@@ -547,7 +559,7 @@ class GestureReleaseInstrumentedTest {
         onMain {
             assertFalse(h.composer.hasHold())
             assertTrue(h.pending.isEmpty())
-            assertTrue(h.composer.tap(300, 300, 50))
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(h.permit, 300, 300, 50))
         }
         h.finish()
     }
@@ -555,14 +567,13 @@ class GestureReleaseInstrumentedTest {
     @Test
     fun cancelledMultiTouchReleaseDoesNotRepressOrClaimSuccessOnRetry() {
         val h = Harness()
-        onMain {
-            assertTrue(h.composer.padHold(100, 100))
-            assertTrue(h.composer.dragBegin(400, 400))
-        }
+        assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(h.permit, 100, 100))
         h.finish()
+        assertEquals(DispatchReceipt.ACCEPTED, h.composer.dragBegin(h.permit, 400, 400))
         // 两个触点的按住段尚在执行，再排一个视角移动，释放应丢弃这个移动。
-        onMain { assertTrue(h.composer.dragStep(450, 450, 80)) }
+        val move = h.submit { h.composer.dragStep(h.permit, 450, 450, 80) }
         val release = h.release()
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, move.get(1, TimeUnit.SECONDS))
         h.finish()
         onMain {
             val gesture = h.pending.first().gesture
@@ -581,7 +592,7 @@ class GestureReleaseInstrumentedTest {
         assertFalse(h.release().get(1, TimeUnit.SECONDS))
         onMain {
             assertTrue(h.pending.isEmpty())
-            assertFalse(h.composer.tap(300, 300, 50))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 300, 300, 50))
             assertTrue(h.composer.manualRecoveryRequired())
             assertEquals("抬手被取消", h.composer.manualRecoveryReason())
             assertFalse(h.composer.releaseConfirmed())
@@ -591,7 +602,7 @@ class GestureReleaseInstrumentedTest {
     @Test
     fun rejectedLiftKeepsOldStrokeForRetry() {
         val h = Harness()
-        onMain { assertTrue(h.composer.padHold(100, 100)) }
+        onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(h.permit, 100, 100)) }
         h.finish()
         onMain { h.accept = false }
         assertFalse(h.release().get(1, TimeUnit.SECONDS))
@@ -599,7 +610,7 @@ class GestureReleaseInstrumentedTest {
             assertTrue(h.composer.hasHold())
             assertTrue(h.composer.manualRecoveryRequired())
             assertEquals("抬手派发被拒绝", h.composer.manualRecoveryReason())
-            assertFalse(h.composer.padHold(200, 200))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.padHold(h.permit, 200, 200))
             h.accept = true
         }
         val retry = h.release()
@@ -609,9 +620,9 @@ class GestureReleaseInstrumentedTest {
         onMain {
             assertFalse(h.composer.hasHold())
             assertTrue("清理重试不能自动解除人工恢复", h.composer.manualRecoveryRequired())
-            assertFalse(h.composer.tap(300, 300, 50))
-            assertTrue(h.composer.recoverInput())
-            assertTrue(h.composer.tap(300, 300, 50))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 300, 300, 50))
+            h.recover()
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(h.permit, 300, 300, 50))
         }
         h.finish()
     }
@@ -619,7 +630,7 @@ class GestureReleaseInstrumentedTest {
     @Test
     fun timeoutStaysLockedAfterLateLiftUntilExplicitRecovery() {
         val h = Harness()
-        onMain { assertTrue(h.composer.padHold(100, 100)) }
+        onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(h.permit, 100, 100)) }
         h.finish()
         assertFalse(h.release(100).get(1, TimeUnit.SECONDS))
         instrumentation.waitForIdleSync()
@@ -628,7 +639,7 @@ class GestureReleaseInstrumentedTest {
             assertTrue(h.composer.manualRecoveryRequired())
             assertEquals("等待抬手超时", h.composer.manualRecoveryReason())
             assertFalse(h.composer.releaseConfirmed())
-            assertFalse(h.composer.tap(300, 300, 50))
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 300, 300, 50))
         }
         h.finish()
         instrumentation.waitForIdleSync()
@@ -637,10 +648,10 @@ class GestureReleaseInstrumentedTest {
             assertFalse(h.composer.hasHold())
             assertTrue("迟到成功只更新释放状态", h.composer.releaseConfirmed())
             assertTrue("迟到成功不能解除人工恢复锁定", h.composer.manualRecoveryRequired())
-            assertFalse(h.composer.tap(300, 300, 50))
-            assertTrue(h.composer.recoverInput())
+            assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 300, 300, 50))
+            h.recover()
             assertFalse(h.composer.manualRecoveryRequired())
-            assertTrue(h.composer.tap(300, 300, 50))
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(h.permit, 300, 300, 50))
         }
         h.finish()
     }
@@ -648,7 +659,7 @@ class GestureReleaseInstrumentedTest {
     @Test
     fun interruptedWorkerStillWaitsForInstantAndRestoresInterruptFlag() {
         val h = Harness()
-        onMain { assertTrue(h.composer.tap(100, 100, 100)) }
+        onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(h.permit, 100, 100, 100)) }
         val interrupted = AtomicBoolean()
         val release = h.release(interrupted = interrupted)
         assertFalse(release.isDone)
@@ -660,7 +671,7 @@ class GestureReleaseInstrumentedTest {
     @Test
     fun cancelledInstantWithNoHoldDoesNotReportAnEmptyListAsReleased() {
         val h = Harness()
-        onMain { assertTrue(h.composer.tap(100, 100, 100)) }
+        onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(h.permit, 100, 100, 100)) }
         val release = h.release()
         h.finish(cancel = true)
         assertFalse(release.get(1, TimeUnit.SECONDS))
@@ -674,9 +685,46 @@ class GestureReleaseInstrumentedTest {
     }
 
     @Test
+    fun revokedBudgetLiftCannotRestoreAHoldOrTheTriggeringTap() {
+        val h = Harness()
+        val permit = h.authority.open(InputTask.DEBUG, 20L).permit!!
+        assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(permit, 100, 100))
+        h.finish()
+        repeat(7) {
+            assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(permit, 200, 200, 30))
+            h.finish()
+        }
+        val tap = h.submit { h.composer.tap(permit, 300, 300, 30) }
+        assertFalse(h.pending.single().gesture.getStroke(0).willContinue())
+        assertTrue(h.authority.revoke(permit))
+        h.finish()
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, tap.get(1, TimeUnit.SECONDS))
+        assertTrue(h.pending.isEmpty())
+        assertTrue(h.composer.canStartNewBatch())
+    }
+
+    @Test
+    fun recoveryAfterExternalLockDoesNotReviveTheProbeBatch() {
+        val h = Harness()
+        assertTrue(h.safety.forceRecovery("外部锁定"))
+        assertTrue(h.composer.recoverInput())
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(h.permit, 100, 200, 30))
+        assertTrue(h.pending.isEmpty())
+    }
+
+    @Test
+    fun realtimePermitAloneCannotSubmitAnUntrackedGesture() {
+        val h = Harness()
+        val permit = h.authority.open(InputTask.REALTIME, 10L).permit!!
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.tap(permit, 100, 200, 30))
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, h.composer.padHold(permit, 100, 200))
+        assertTrue(h.pending.isEmpty())
+    }
+
+    @Test
     fun authorizedDispatchReturnsAcceptedOnlyAfterGestureSubmission() {
         val h = Harness()
-        val permit = h.authority.open(InputTask.REALTIME, 1L).permit!!
+        val permit = h.authority.open(InputTask.DEBUG, 1L).permit!!
         onMain {
             assertEquals(DispatchReceipt.ACCEPTED, h.composer.tap(permit, 100, 200, 30))
         }
@@ -716,15 +764,15 @@ class GestureReleaseInstrumentedTest {
             assertTrue("revoked queued tap must not reach dispatchGesture", h.pending.isEmpty())
             assertFalse(h.composer.manualRecoveryRequired())
         }
-        val cleanup = h.release()
+        assertTrue(h.composer.releaseBatch(permit.connectionId, permit.batchId))
         h.finish()
-        assertTrue(cleanup.get(1, TimeUnit.SECONDS))
+        assertFalse(h.composer.hasHold())
     }
 
     @Test
     fun unknownAuthorizedDispatchLocksAndRevokesWithoutRetry() {
         val h = Harness()
-        val permit = h.authority.open(InputTask.REALTIME, 3L).permit!!
+        val permit = h.authority.open(InputTask.DEBUG, 3L).permit!!
         onMain { h.failure = IllegalStateException("binder dropped") }
         onMain {
             assertEquals(DispatchReceipt.UNKNOWN, h.composer.tap(permit, 300, 300, 30))
@@ -804,7 +852,7 @@ class GestureReleaseInstrumentedTest {
             assertFalse(h.composer.manualRecoveryRequired())
         }
 
-        val second = h.authority.open(InputTask.REALTIME, 5L).permit!!
+        val second = h.authority.open(InputTask.DEBUG, 5L).permit!!
         onMain { assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(second, 200, 200)) }
         h.finish()
         onMain {
@@ -875,8 +923,7 @@ class GestureReleaseInstrumentedTest {
         }
         readers.forEach { it.join(2000) }
         assertTrue(failures.joinToString(), failures.isEmpty())
-        val cleanup = h.release()
-        assertTrue(cleanup.get(1, TimeUnit.SECONDS))
+        assertTrue(h.composer.releaseBatchAndWait(permit.connectionId, permit.batchId))
         onMain { assertFalse(h.composer.hasHold()) }
     }
 }

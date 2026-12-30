@@ -27,24 +27,17 @@ class GestureStreamInstrumentedTest {
 
     private lateinit var permit: InputPermit
 
-    private fun connectAndConfirmIdle() {
+    private fun connectAndConfirmIdle(scenario: ActivityScenario<GestureProbeActivity>) {
         InputAccessibilityService.attach(InstrumentationRegistry.getInstrumentation().targetContext)
         val connectedDeadline = SystemClock.uptimeMillis() + 5000L
         while (!InputAccessibilityService.isConnected() && SystemClock.uptimeMillis() < connectedDeadline) {
             SystemClock.sleep(50)
         }
         assertTrue("请先连接无障碍服务", InputAccessibilityService.isConnected())
-        if (InputAccessibilityService.inputRecoveryState().required) {
-            assertTrue("人工确认触控正常后才能恢复输入", InputAccessibilityService.recoverInput())
-        }
-        assertTrue("已连接时应能显式调用恢复入口", InputAccessibilityService.recoverInput())
-        assertFalse(InputAccessibilityService.inputRecoveryState().required)
-        assertTrue(
-            "debug input probe needs synthetic foreground and capture frames",
-            InputAccessibilityService.enableDebugForegroundForTest(withCaptureFrames = true),
-        )
+        assertTrue("需要人工确认触控正常后恢复", !InputAccessibilityService.inputRecoveryState().required)
+        scenario.onActivity { assertTrue(it.enableProbe("com.miHoYo.Yuanshen", true)) }
         val grant = InputAccessibilityService.openPermit(
-            InputTask.PATHING,
+            InputTask.DEBUG,
             SystemClock.elapsedRealtimeNanos(),
         )
         assertTrue(grant.reason ?: "无法取得输入许可", grant.permit != null)
@@ -58,9 +51,9 @@ class GestureStreamInstrumentedTest {
 
     @Test
     fun sustainedMovementAndRepeatedClicksDeliverEveryTouchAndReleaseAll() {
-        connectAndConfirmIdle()
         ActivityScenario.launch(GestureProbeActivity::class.java).use { scenario ->
             SystemClock.sleep(500)
+            connectAndConfirmIdle(scenario)
             try {
                 assertTrue(accepted(InputAccessibilityService.padHold(permit, 200, 500)))
                 SystemClock.sleep(100)
@@ -93,9 +86,9 @@ class GestureStreamInstrumentedTest {
 
     @Test
     fun turnsBudgetRebuildsSameIdRepressAndStopLeaveNoActivePointers() {
-        connectAndConfirmIdle()
         ActivityScenario.launch(GestureProbeActivity::class.java).use { scenario ->
             SystemClock.sleep(500)
+            connectAndConfirmIdle(scenario)
             var taps = 0
             try {
                 assertTrue(accepted(InputAccessibilityService.padHold(permit, 200, 500)))
@@ -149,7 +142,9 @@ class GestureStreamInstrumentedTest {
 
     @Test
     fun mainProcessFallbackLockIsVisibleToConnectedAccessibilityProcessAndRecovers() {
-        connectAndConfirmIdle()
+        val scenario = ActivityScenario.launch(GestureProbeActivity::class.java)
+        SystemClock.sleep(300)
+        connectAndConfirmIdle(scenario)
         assertTrue(releaseAll())
         assertTrue(InputAccessibilityService.revokePermit(permit))
         var fresh: InputPermit? = null
@@ -161,16 +156,21 @@ class GestureStreamInstrumentedTest {
             assertEquals("桥接失败后的安全锁定", remote.reason)
             assertNull(
                 "locked accessibility process must reject new business permits",
-                InputAccessibilityService.openPermit(InputTask.REALTIME, 700L).permit,
+                InputAccessibilityService.openPermit(InputTask.DEBUG, 700L).permit,
             )
 
+            assertFalse("探针不能解除恢复锁", InputAccessibilityService.recoverInput())
+            assertTrue(InputAccessibilityService.inputRecoveryState().required)
+            assertTrue(InputAccessibilityService.disableDebugForegroundForTest())
             assertTrue(InputAccessibilityService.recoverInput())
+            scenario.onActivity { assertTrue(it.enableProbe("com.miHoYo.Yuanshen", true)) }
             assertFalse(InputAccessibilityService.inputRecoveryState().required)
-            val grant = InputAccessibilityService.openPermit(InputTask.REALTIME, 701L)
+            val grant = InputAccessibilityService.openPermit(InputTask.DEBUG, 701L)
             assertTrue(grant.reason ?: "recovery must allow a fresh permit", grant.permit != null)
             fresh = grant.permit
         } finally {
-            if (InputAccessibilityService.inputRecoveryState().required) {
+            scenario.close()
+            if (InputAccessibilityService.inputRecoveryState().reason == "桥接失败后的安全锁定") {
                 InputAccessibilityService.recoverInput()
             }
             fresh?.let {
@@ -182,12 +182,12 @@ class GestureStreamInstrumentedTest {
 
     @Test
     fun concurrentFallbackLockIsNotLostAgainstAccessibilityReleaseUpdate() {
-        connectAndConfirmIdle()
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val helperUri = Uri.parse("content://${context.packageName}.input_lock_test")
         context.contentResolver.call(helperUri, "ping", null, null)
-        ActivityScenario.launch(GestureProbeActivity::class.java).use {
+        ActivityScenario.launch(GestureProbeActivity::class.java).use { scenario ->
             SystemClock.sleep(300)
+            connectAndConfirmIdle(scenario)
             try {
                 assertTrue(accepted(InputAccessibilityService.padHold(permit, 200, 500)))
                 SystemClock.sleep(150)
@@ -270,9 +270,10 @@ class GestureStreamInstrumentedTest {
                 val recovery = InputAccessibilityService.inputRecoveryState()
                 assertTrue("concurrent release update overwrote fallback lock", recovery.required)
                 assertEquals("并发回退锁", recovery.reason)
-                assertNull(InputAccessibilityService.openPermit(InputTask.REALTIME, 800L).permit)
+                assertNull(InputAccessibilityService.openPermit(InputTask.DEBUG, 800L).permit)
             } finally {
-                if (InputAccessibilityService.inputRecoveryState().required) {
+                InputAccessibilityService.disableDebugForegroundForTest()
+                if (InputAccessibilityService.inputRecoveryState().reason == "并发回退锁") {
                     InputAccessibilityService.recoverInput()
                 }
                 InputAccessibilityService.revokePermit(permit)

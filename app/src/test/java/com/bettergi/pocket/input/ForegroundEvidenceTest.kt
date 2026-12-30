@@ -460,7 +460,7 @@ class ForegroundEvidenceTest {
         permitAllowed = { authority.businessInputBlockReason(it.packageName) == null },
     )
     private val stops = mutableListOf<Long>()
-    private val guard = ForegroundPermitGuard(authority, permits) { _, unknownAt -> stops += unknownAt }
+    private val guard = ForegroundPermitGuard(authority, permits) { _, _, unknownAt -> stops += unknownAt }
 
     private fun transitionTo(pkg: String) {
         authority.windowChanged(pkg, true)

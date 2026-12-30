@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,6 +21,9 @@ class InputPermitAuthorityTest {
         assertEquals(InputTask.REALTIME, permit.task)
         assertTrue(authority.validate(permit))
         assertFalse(authority.validate(permit.copy(task = InputTask.PATHING)))
+
+        assertNull("同一批次不能换任务后共用清理权限", authority.open(InputTask.DEBUG, 10L).permit)
+        assertTrue(authority.validate(permit))
 
         val replacement = authority.open(InputTask.PATHING, 11L).permit
         assertNotNull(replacement)
