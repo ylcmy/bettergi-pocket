@@ -15,6 +15,7 @@ class PathingRuntime(
     private val frames: PathingFrameSource,
     private val sleep: (Long) -> Unit = { Thread.sleep(it) },
     private val nanoTime: () -> Long = { System.nanoTime() },
+    val review: ForegroundReview? = null,
     private val stopCheck: (() -> String?)? = null,
 ) {
     @Volatile
@@ -26,10 +27,12 @@ class PathingRuntime(
         private set
 
     private var lastSequence = 0L
+    private var lastSessionId: Long? = null
     private var stopCheckedAtNs = 0L
     private var stopCheckedOnce = false
 
-    fun cancel() {
+    fun cancel(reason: String? = null) {
+        if (reason != null) stopReason = reason
         cancelled = true
     }
 
@@ -62,12 +65,16 @@ class PathingRuntime(
      */
     fun nextFrame(timeoutMs: Long): CapturedBgrFrame? {
         checkCancelled()
-        val frame = frames.acquireNewer(lastSequence, timeoutMs)
+        val frame = frames.acquireNewer(lastSessionId, lastSequence, timeoutMs)
         if (cancelled || Thread.currentThread().isInterrupted) {
             frame?.bgr?.release()
             throw CancellationException(stopReason)
         }
         if (frame != null) {
+            if (frame.sessionId != lastSessionId) {
+                lastSessionId = frame.sessionId
+                lastSequence = 0L
+            }
             lastSequence = frame.sequence
         }
         return frame

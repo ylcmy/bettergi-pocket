@@ -3,8 +3,13 @@ package com.bettergi.pocket.debug
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.bettergi.pocket.input.DispatchReceipt
 import com.bettergi.pocket.input.InputAccessibilityService
+import com.bettergi.pocket.input.InputGesture
+import com.bettergi.pocket.input.InputTask
+import com.bettergi.pocket.input.sharedInputChannel
 import com.bettergi.pocket.service.TriggerForegroundService
+import java.util.concurrent.TimeUnit
 
 /** ADB 测试复用正式无障碍桥接，不依赖 shell input，也不加入 Release 包。 */
 class DeviceAutomationReceiver : BroadcastReceiver() {
@@ -13,9 +18,13 @@ class DeviceAutomationReceiver : BroadcastReceiver() {
         val connected = InputAccessibilityService.isConnected()
         when (intent.action) {
             ACTION_STATUS -> {
+                val foreground = InputAccessibilityService.foregroundState()
                 setResult(
                     if (connected) 0 else 1,
-                    "connected=$connected;genshinForeground=${InputAccessibilityService.isGenshinInForeground()}",
+                    "connected=$connected;genshinForeground=${InputAccessibilityService.isGenshinInForeground()}" +
+                        ";foreground=${foreground.status};foregroundReason=${foreground.reason}" +
+                        ";foregroundObservedAt=${foreground.observedAtElapsedMs}" +
+                        ";connectionId=${foreground.connectionId.orEmpty()}",
                     null,
                 )
                 return
@@ -58,7 +67,20 @@ class DeviceAutomationReceiver : BroadcastReceiver() {
             setResult(1, "invalid coordinates or duration", null)
             return
         }
-        val accepted = connected && InputAccessibilityService.click(x, y, duration.toLong())
+        var accepted = false
+        if (connected) {
+            val session = sharedInputChannel.open(InputTask.DEBUG)
+            if (session != null) {
+                val receipt = try {
+                    session.dispatch(InputGesture.Tap(x, y, duration.toLong()))
+                        .get(4500L, TimeUnit.MILLISECONDS)
+                } catch (_: Exception) {
+                    DispatchReceipt.UNKNOWN
+                }
+                accepted = receipt == DispatchReceipt.ACCEPTED
+                session.cancel()
+            }
+        }
         // accepted 仅代表提交成功；需用操作前后截图确认目标界面变化。
         setResult(if (accepted) 0 else 1, "gestureAccepted=$accepted;x=$x;y=$y", null)
     }

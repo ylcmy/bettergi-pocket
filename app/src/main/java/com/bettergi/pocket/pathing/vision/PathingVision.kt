@@ -4,6 +4,7 @@ import org.opencv.core.Mat
 
 enum class MotionStatus {
     Unknown,
+    Ground,
     Climb,
     Fly,
     Other,

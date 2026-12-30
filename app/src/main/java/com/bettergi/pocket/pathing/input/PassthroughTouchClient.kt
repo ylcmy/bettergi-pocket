@@ -6,133 +6,213 @@ import com.bettergi.pocket.overlay.OverlayWindowController
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+internal interface PassthroughOverlay {
+    fun prepareArea(x1: Int, y1: Int, x2: Int, y2: Int): Boolean
+    fun restore(): Unit
+}
+
+internal interface MainThreadExecutor {
+    fun isMain(): Boolean
+    fun postDelayed(delayMs: Long, task: () -> Unit): Boolean
+}
 
 /**
  * 地图追踪的触控先让开挡住落点的悬浮窗，再把笔画交给无障碍服务。
- * 悬浮窗标志只能在主线程改，所以从路线线程进来时会切过去等它改完再派发。
+ * 悬浮窗状态只在主线程改；跨进程派发在工作线程等待，避免占住应用主线程。
  */
-class PassthroughTouchClient(
-    private val overlay: OverlayWindowController,
-    private val delegate: TouchClient = AccessibilityTouchClient,
+class PassthroughTouchClient internal constructor(
+    private val overlay: PassthroughOverlay,
+    private val delegate: TouchClient,
+    private val main: MainThreadExecutor,
+    private val awaitWindowUpdate: () -> Boolean,
 ) : TouchClient {
-    private val main = Handler(Looper.getMainLooper())
+    constructor(
+        overlay: OverlayWindowController,
+        delegate: TouchClient,
+    ) : this(
+        overlay = object : PassthroughOverlay {
+            override fun prepareArea(x1: Int, y1: Int, x2: Int, y2: Int): Boolean =
+                overlay.prepareAreaPassthrough(x1, y1, x2, y2)
+
+            override fun restore() = overlay.restoreClickPassthrough()
+        },
+        delegate = delegate,
+        main = AndroidMainThreadExecutor(),
+        awaitWindowUpdate = {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                true
+            } else {
+                val ready = CountDownLatch(1)
+                Handler(Looper.getMainLooper()).postDelayed({ ready.countDown() }, WINDOW_UPDATE_DELAY_MS)
+                try {
+                    ready.await(SYNC_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    false
+                }
+            }
+        },
+    )
+
     private var holdArmed = false
     private var dragArmed = false
     private var lastDragX = 0
     private var lastDragY = 0
     private val armedButtons = HashSet<String>()
 
-    override fun padHold(x: Int, y: Int): Boolean = onMain {
-        val armed = overlay.prepareAreaPassthrough(x, y, x, y)
+    override fun padHold(x: Int, y: Int): Boolean {
+        val armed = onMain(false) {
+            if (holdArmed) {
+                false
+            } else {
+                overlay.prepareArea(x, y, x, y)
+            }
+        }
         val ok = delegate.padHold(x, y)
         if (armed) {
-            if (ok) holdArmed = true else overlay.restoreClickPassthrough()
+            onMain(Unit) {
+                if (ok) holdArmed = true else overlay.restore()
+            }
         }
-        ok
+        return ok
     }
 
-    override fun padRelease(): Boolean = onMain {
+    override fun padRelease(): Boolean {
         val ok = delegate.padRelease()
-        if (holdArmed) {
-            holdArmed = false
-            overlay.restoreClickPassthrough()
+        onMain(Unit) {
+            if (holdArmed) {
+                holdArmed = false
+                overlay.restore()
+            }
         }
-        ok
+        return ok
     }
 
-    override fun buttonDown(id: String, x: Int, y: Int): Boolean = onMain {
-        val armed = overlay.prepareAreaPassthrough(x, y, x, y)
+    override fun buttonDown(id: String, x: Int, y: Int): Boolean {
+        val armed = onMain(false) {
+            if (id in armedButtons) {
+                false
+            } else {
+                overlay.prepareArea(x, y, x, y)
+            }
+        }
         val ok = delegate.buttonDown(id, x, y)
         if (armed) {
-            if (ok) armedButtons += id else overlay.restoreClickPassthrough()
+            onMain(Unit) {
+                if (ok) armedButtons += id else overlay.restore()
+            }
         }
-        ok
+        return ok
     }
 
-    override fun buttonUp(id: String): Boolean = onMain {
+    override fun buttonUp(id: String): Boolean {
         val ok = delegate.buttonUp(id)
-        if (armedButtons.remove(id)) overlay.restoreClickPassthrough()
-        ok
+        onMain(Unit) {
+            if (armedButtons.remove(id)) overlay.restore()
+        }
+        return ok
     }
 
     override fun tap(x: Int, y: Int, durationMs: Long): Boolean {
-        var armed = false
-        if (!onMain { armed = overlay.prepareAreaPassthrough(x, y, x, y); true }) return false
-        // WindowManager 的输入窗口更新异步生效；路线线程等待两帧，避免 DOWN 仍落到旧悬浮窗。
-        if (armed && Looper.myLooper() != main.looper) {
-            val ready = CountDownLatch(1)
-            main.postDelayed({ ready.countDown() }, 64L)
-            val updated = try { ready.await(SYNC_TIMEOUT_MS,TimeUnit.MILLISECONDS) }
-                catch (_: InterruptedException) { Thread.currentThread().interrupt(); false }
-            if (!updated) {
-                main.post { overlay.restoreClickPassthrough() }
-                return false
+        val armed = onMain(false) { overlay.prepareArea(x, y, x, y) }
+        if (armed && !main.isMain() && !awaitWindowUpdate()) {
+            onMain(Unit) { overlay.restore() }
+            return false
+        }
+        val ok = delegate.tap(x, y, durationMs)
+        if (armed) {
+            scheduleRestore(if (ok) durationMs + RESTORE_DELAY_MS else 0L)
+        }
+        return ok
+    }
+
+    override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
+        val armed = onMain(false) { overlay.prepareArea(x1, y1, x2, y2) }
+        val ok = delegate.swipe(x1, y1, x2, y2, durationMs)
+        if (armed) {
+            scheduleRestore(if (ok) durationMs + RESTORE_DELAY_MS else 0L)
+        }
+        return ok
+    }
+
+    override fun dragBegin(x: Int, y: Int): Boolean {
+        val armed = onMain(false) {
+            lastDragX = x
+            lastDragY = y
+            if (dragArmed) {
+                false
+            } else {
+                overlay.prepareArea(x, y, x, y)
             }
         }
-        return onMain {
-            val ok = delegate.tap(x, y, durationMs)
-            if (armed) scheduleRestore(if (ok) durationMs + RESTORE_DELAY_MS else 0L)
-            ok
-        }
-    }
-
-    override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean = onMain {
-        val armed = overlay.prepareAreaPassthrough(x1, y1, x2, y2)
-        val ok = delegate.swipe(x1, y1, x2, y2, durationMs)
-        if (armed) scheduleRestore(if (ok) durationMs + RESTORE_DELAY_MS else 0L)
-        ok
-    }
-
-    override fun dragBegin(x: Int, y: Int): Boolean = onMain {
-        lastDragX = x
-        lastDragY = y
-        val armed = overlay.prepareAreaPassthrough(x, y, x, y)
         val ok = delegate.dragBegin(x, y)
         if (armed) {
-            if (ok) dragArmed = true else overlay.restoreClickPassthrough()
+            onMain(Unit) {
+                if (ok) dragArmed = true else overlay.restore()
+            }
         }
-        ok
+        return ok
     }
 
-    override fun pinch(centerX: Int, centerY: Int, startSpan: Int, endSpan: Int, durationMs: Long): Boolean = onMain {
+    override fun pinch(
+        centerX: Int,
+        centerY: Int,
+        startSpan: Int,
+        endSpan: Int,
+        durationMs: Long,
+    ): Boolean {
         val radius = (maxOf(startSpan, endSpan) + 1) / 2
-        val armed = overlay.prepareAreaPassthrough(centerX - radius, centerY, centerX + radius, centerY)
+        val armed = onMain(false) {
+            overlay.prepareArea(centerX - radius, centerY, centerX + radius, centerY)
+        }
         val ok = delegate.pinch(centerX, centerY, startSpan, endSpan, durationMs)
-        if (armed) scheduleRestore(if (ok) durationMs + RESTORE_DELAY_MS else 0L)
-        ok
+        if (armed) {
+            scheduleRestore(if (ok) durationMs + RESTORE_DELAY_MS else 0L)
+        }
+        return ok
     }
 
-    override fun dragStep(x: Int, y: Int, durationMs: Long): Boolean = onMain {
-        if (!dragArmed && overlay.prepareAreaPassthrough(lastDragX, lastDragY, x, y)) {
-            dragArmed = true
+    override fun dragStep(x: Int, y: Int, durationMs: Long): Boolean {
+        onMain(Unit) {
+            if (!dragArmed && overlay.prepareArea(lastDragX, lastDragY, x, y)) {
+                dragArmed = true
+            }
+            lastDragX = x
+            lastDragY = y
         }
-        lastDragX = x
-        lastDragY = y
         val ok = delegate.dragStep(x, y, durationMs)
-        if (!ok && dragArmed) {
-            dragArmed = false
-            overlay.restoreClickPassthrough()
+        if (!ok) {
+            onMain(Unit) {
+                if (dragArmed) {
+                    dragArmed = false
+                    overlay.restore()
+                }
+            }
         }
-        ok
+        return ok
     }
 
-    override fun dragEnd(): Boolean = onMain {
+    override fun dragEnd(): Boolean {
         val ok = delegate.dragEnd()
-        if (dragArmed) {
-            dragArmed = false
-            scheduleRestore(RESTORE_DELAY_MS)
+        onMain(Unit) {
+            if (dragArmed) {
+                dragArmed = false
+                scheduleRestore(RESTORE_DELAY_MS)
+            }
         }
-        ok
+        return ok
     }
 
-    override fun releaseAll(): Boolean = onMain {
+    override fun releaseAll(): Boolean {
         val ok = delegate.releaseAll()
-        restoreHolds()
-        ok
+        onMain(Unit) { restoreHolds() }
+        return ok
     }
 
     override fun releaseAllAndWait(timeoutMs: Long): Boolean {
-        if (Looper.myLooper() == main.looper) {
+        if (main.isMain()) {
             releaseAll()
             return false
         }
@@ -141,11 +221,24 @@ class PassthroughTouchClient(
             // 不占住应用主线程；实际抬手完成后再恢复悬浮窗的触摸拦截。
             val ok = delegate.releaseAllAndWait(timeoutMs)
             interrupted = Thread.interrupted() || interrupted
-            return onMain { restoreHolds(); true } && ok
+            return onMain(true) { restoreHolds(); true } && ok
         } finally {
             if (interrupted) Thread.currentThread().interrupt()
         }
     }
+
+    override fun revokePermitAndRelease(timeoutMs: Long): Boolean {
+        val start = System.nanoTime()
+        val ok = delegate.revokePermitAndRelease(timeoutMs)
+        val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+        val restored = onMain(false, (timeoutMs - elapsed).coerceAtLeast(0L)) {
+            restoreHolds()
+            true
+        }
+        return ok && restored
+    }
+
+    override fun reopenPermit(deadlineElapsedMs: Long?): Boolean = delegate.reopenPermit(deadlineElapsedMs)
 
     private fun restoreHolds() {
         var armed = armedButtons.size
@@ -158,42 +251,57 @@ class PassthroughTouchClient(
             dragArmed = false
             armed++
         }
-        repeat(armed) { overlay.restoreClickPassthrough() }
+        repeat(armed) { overlay.restore() }
     }
 
     private fun scheduleRestore(delayMs: Long) {
-        if (delayMs <= 0L) {
-            overlay.restoreClickPassthrough()
-        } else {
-            main.postDelayed({ overlay.restoreClickPassthrough() }, delayMs)
+        val restored = AtomicBoolean(false)
+        val task = {
+            if (restored.compareAndSet(false, true)) overlay.restore()
+        }
+        if (!main.postDelayed(delayMs, task)) {
+            task()
         }
     }
 
-    private fun onMain(block: () -> Boolean): Boolean {
-        if (Looper.myLooper() == main.looper) return block()
+    private fun <T> onMain(fallback: T, timeoutMs: Long = SYNC_TIMEOUT_MS, block: () -> T): T {
+        if (main.isMain()) return block()
         val latch = CountDownLatch(1)
-        val result = AtomicBoolean(false)
-        val posted = main.post {
+        val result = AtomicReference<T>()
+        val error = AtomicReference<Throwable>()
+        val posted = main.postDelayed(0L) {
             try {
                 result.set(block())
+            } catch (caught: Throwable) {
+                error.set(caught)
             } finally {
                 latch.countDown()
             }
         }
-        if (!posted) return false
+        if (!posted) return fallback
         val completed = try {
-            latch.await(SYNC_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
-            // 停止会中断路线线程，主线程仍会执行已提交的释放；把取消交回 runtime 处理。
             Thread.currentThread().interrupt()
             false
         }
-        if (!completed) return false
+        if (!completed) return fallback
+        error.get()?.let { throw it }
         return result.get()
+    }
+
+    private class AndroidMainThreadExecutor : MainThreadExecutor {
+        private val handler = Handler(Looper.getMainLooper())
+        override fun isMain(): Boolean = Looper.myLooper() == Looper.getMainLooper()
+        override fun postDelayed(delayMs: Long, task: () -> Unit): Boolean {
+            val runnable = Runnable(task)
+            return if (delayMs <= 0L) handler.post(runnable) else handler.postDelayed(runnable, delayMs)
+        }
     }
 
     private companion object {
         const val RESTORE_DELAY_MS = 40L
+        const val WINDOW_UPDATE_DELAY_MS = 64L
         const val SYNC_TIMEOUT_MS = 3000L
     }
 }

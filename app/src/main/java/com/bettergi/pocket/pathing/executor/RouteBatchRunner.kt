@@ -3,6 +3,7 @@ package com.bettergi.pocket.pathing.executor
 import com.bettergi.pocket.pathing.model.PathingResult
 import com.bettergi.pocket.pathing.model.PathingRoute
 import com.bettergi.pocket.pathing.model.PathingRoutes
+import com.bettergi.pocket.pathing.model.RouteAbortException
 import com.bettergi.pocket.pathing.settings.PathingRouteSource
 import java.util.concurrent.CancellationException
 import com.bettergi.pocket.pathing.PathingProgress
@@ -42,6 +43,9 @@ class RouteBatchRunner(
                 checkCancelled()
                 log("开始路线 $name")
                 val result = execute(route)
+                if (result.abortBatch) {
+                    throw RouteAbortException(result.errorMessage ?: "地图追踪已终止。")
+                }
                 checkCancelled()
                 if (result.isSuccess) {
                     completed++

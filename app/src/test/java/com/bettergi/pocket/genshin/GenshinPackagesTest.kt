@@ -15,6 +15,12 @@ class GenshinPackagesTest {
         assertTrue(GenshinPackages.isGenshinPackage("com.miHoYo.ys.huawei"))
         assertFalse(GenshinPackages.isGenshinPackage("com.bettergi.pocket"))
         assertFalse(GenshinPackages.isGenshinPackage(null))
+
+        assertTrue(GenshinPackages.isSupportedGamePackage("com.miHoYo.Yuanshen"))
+        assertTrue(GenshinPackages.isSupportedGamePackage("com.miHoYo.cloudgames.ys"))
+        assertFalse("broad discovery must not widen input clients", GenshinPackages.isSupportedGamePackage("com.miHoYo.ys.huawei"))
+        assertFalse(GenshinPackages.isSupportedGamePackage("com.miHoYo.Yuanshen.fake"))
+        assertFalse(GenshinPackages.isSupportedGamePackage("com.mihoyo.yuanshen"))
     }
 
     @Test
@@ -76,6 +82,15 @@ class GenshinPackagesTest {
             GenshinPackages.shouldAttemptAutoLaunch(
                 enabled = true,
                 genshinInForeground = false,
+                alreadyAttempted = true,
+                allowed = true,
+            ),
+        )
+        assertFalse(
+            "lost or unknown foreground must not trigger another launch",
+            GenshinPackages.shouldAttemptAutoLaunch(
+                enabled = true,
+                genshinInForeground = null,
                 alreadyAttempted = true,
                 allowed = true,
             ),

@@ -10,6 +10,8 @@ import com.bettergi.pocket.pathing.settings.PathingSettings
 import com.bettergi.pocket.pathing.vision.PathingVision
 
 /** 来源：PC PathExecutor、PathingConditionConfig、ElementalCollectHandler。切人改为手机头像点按。 */
+data class GuardianOutcome(val performed: Boolean, val yielded: Boolean)
+
 class PathingParty(
     private val runtime: PathingRuntime,
     private val input: GameInput,
@@ -25,8 +27,20 @@ class PathingParty(
     private val lastSkill = HashMap<String, Long>()
     // 切人失败的角色可能已经死亡；本条路线内不再尝试，重新识别队伍也不清除。
     private val failedSwitchAvatars = HashSet<String>()
+    private var beforeInput: (() -> Boolean)? = null
+    private var yielded = false
 
     fun invalidate() { team = emptyList() }
+
+    fun setBeforeInput(guard: (() -> Boolean)?) {
+        beforeInput = guard
+    }
+
+    fun consumeYielded(): Boolean {
+        val value = yielded
+        yielded = false
+        return value
+    }
 
     fun prepare(actions: Set<PathAction>) {
         if (team.isNotEmpty()) return
@@ -54,7 +68,15 @@ class PathingParty(
     }
 
     /** 地面行走且目标尚远时调用；飞行、攀爬、游泳、跳跃期间不续盾。 */
-    fun renewGuardian(): Boolean {
+    fun renewGuardian(): Boolean = renewGuardianOutcome().performed
+
+    internal fun renewGuardianOutcome(): GuardianOutcome {
+        yielded = false
+        val performed = renewGuardianInternal()
+        return GuardianOutcome(performed, consumeYielded())
+    }
+
+    private fun renewGuardianInternal(): Boolean {
         val guardian = guardianAvatar() ?: return false
         val longPress = guardian.name !in settings.guardianShortAvatars && guardian.name in settings.guardianLongAvatars
         val configuredCd = if (longPress) guardian.skillHoldCd.takeIf { it > 0 } ?: guardian.skillCd else guardian.skillCd
@@ -65,6 +87,7 @@ class PathingParty(
         if (!switchTo(guardian.name)) return false
         if (guardian.name == "钟离") {
             // PC 同样向身后放柱子，避免挡住路线。
+            guardInput()
             requireInput(input.holdBackward().succeeded, "转向")
             runtime.delay(200)
             input.releasePad()
@@ -83,6 +106,7 @@ class PathingParty(
         if (!switchTo(avatar.name)) return
         log("${elementName(element)}元素采集：${avatar.name}")
         if (avatar.normalAttack) {
+            guardInput()
             requireInput(input.tapButton(GameButton.Attack, 100).succeeded, "元素普攻")
         } else {
             useSkill(avatar, false)
@@ -113,9 +137,13 @@ class PathingParty(
         lastSkill[avatar.name]?.let { last -> runtime.delay(((last + cd.toLong()) - nowMs()).coerceAtLeast(0)) }
         // 长按分片等待，停止时 finally 保证抬起战技触点。
         if (longPress) {
+            guardInput()
             requireInput(input.holdButton(GameButton.Skill).succeeded, "长按战技")
             try { runtime.delay(1200) } finally { input.releaseButton(GameButton.Skill) }
-        } else requireInput(input.tapButton(GameButton.Skill).succeeded, "战技")
+        } else {
+            guardInput()
+            requireInput(input.tapButton(GameButton.Skill).succeeded, "战技")
+        }
         lastSkill[avatar.name] = nowMs()
         runtime.delay(800)
     }
@@ -139,6 +167,7 @@ class PathingParty(
         val target = before.visible.first { it.avatar.name == name }
         val rect = target.bounds
         repeat(3) {
+            guardInput()
             requireInput(input.tapNative(rect.left + rect.width / 2, rect.top + rect.height / 2).succeeded, "切人")
             // 等待切人动画及队伍栏重排稳定后，再识别原来隐藏的第四人。
             runtime.delay(700)
@@ -168,6 +197,10 @@ class PathingParty(
 
     private fun requireInput(success: Boolean, action: String) { if (!success) fail("$action 触控失败或按钮未标定") }
     private fun fail(message: String): Nothing = throw HandledException(message)
+
+    private fun guardInput() {
+        if (beforeInput?.invoke() == true) yielded = true
+    }
 
     companion object {
         const val AUTO = "自动"

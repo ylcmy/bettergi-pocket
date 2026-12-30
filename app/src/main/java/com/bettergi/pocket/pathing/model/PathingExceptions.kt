@@ -11,3 +11,6 @@ class RetryException(message: String) : Exception(message)
 
 /** 记录恢复点后重试，不消耗次数。来源：BGI `RetryNoCountException`。 */
 class RetryNoCountException(message: String) : Exception(message)
+
+/** 路线让行后无法安全恢复，必须终止整个任务批次。 */
+class RouteAbortException(message: String) : java.util.concurrent.CancellationException(message)

@@ -62,7 +62,9 @@ class GameInput(
         return if (client.padHold(x, y)) InputResult.Ok else InputResult.Failed
     }
 
-    fun releasePad(): InputResult = if (client.padRelease()) InputResult.Ok else InputResult.Failed
+    fun releasePad() {
+        if (!client.padRelease()) throw TouchReleaseException()
+    }
 
     fun tapButton(button: GameButton, durationMs: Long = TAP_MS): InputResult {
         val point = buttonPoint(button) ?: return InputResult.NotCalibrated(button.id)
@@ -131,7 +133,8 @@ class GameInput(
     fun releaseView(): InputResult {
         if (viewTouch == null) return InputResult.Ok
         viewTouch = null
-        return if (client.dragEnd()) InputResult.Ok else InputResult.Failed
+        if (!client.dragEnd()) throw TouchReleaseException()
+        return InputResult.Ok
     }
 
     /**
@@ -166,6 +169,13 @@ class GameInput(
         if (!client.releaseAllAndWait()) throw TouchReleaseException()
         return InputResult.Ok
     }
+
+    fun revokeRouteActions(timeoutMs: Long = 3000L): Boolean {
+        viewTouch = null
+        return client.revokePermitAndRelease(timeoutMs)
+    }
+
+    fun reopenRouteActions(deadlineElapsedMs: Long? = null): Boolean = client.reopenPermit(deadlineElapsedMs)
 
     /** 每个独立动作开始和退出时都清空排队操作，并等待所有触点实际抬起。 */
     fun <T> withReleasedInput(action: () -> T): T {

@@ -4,8 +4,10 @@ import android.os.SystemClock
 import com.bettergi.pocket.capture.CapturedBgrFrame
 import com.bettergi.pocket.pathing.GameButton
 import com.bettergi.pocket.pathing.common.Point2f
+import com.bettergi.pocket.pathing.input.CameraControl
 import com.bettergi.pocket.pathing.input.GameInput
 import com.bettergi.pocket.pathing.input.InputResult
+import com.bettergi.pocket.pathing.map.SceneMap
 import com.bettergi.pocket.pathing.map.MapManager
 import com.bettergi.pocket.pathing.minimap.MiniMapLocator
 import com.bettergi.pocket.pathing.model.HandledException
@@ -17,6 +19,7 @@ import com.bettergi.pocket.pathing.model.PathingRoute
 import com.bettergi.pocket.pathing.model.PathingRoutes
 import com.bettergi.pocket.pathing.model.RetryException
 import com.bettergi.pocket.pathing.model.RetryNoCountException
+import com.bettergi.pocket.pathing.model.RouteAbortException
 import com.bettergi.pocket.pathing.model.WaypointForTrack
 import com.bettergi.pocket.pathing.model.WaypointKind
 import com.bettergi.pocket.pathing.navigation.Navigation
@@ -45,22 +48,44 @@ class PathExecutor(
     private val party: PathingParty? = null,
     /** Debug 入口只请求一次实际脱离，正常路线默认关闭；仍在同一条路线线程内执行。 */
     private val requestRecovery: () -> Boolean = { false },
+    private val map: SceneMap? = null,
+    private val positionProbe: ((CapturedBgrFrame, WaypointForTrack) -> Point2f)? = null,
 ) {
     private val rotate = CameraRotateTask(runtime, input, locator, log)
     private val trap = TrapEscaper({ input.releaseAll() }, log)
+    private val routeGuard = RouteYieldGuard(runtime, input, vision, log)
 
     private var inTrap = 0
     private var skipping = false
     private var resumeSegment = -1
     private var resumePoint = -1
     private var activePoint = 0
+    private var activeWaypoint: WaypointForTrack? = null
     private var previousPosition: Point2f? = null
     private var lastGadgetAtMs = 0L
     private var lastPickupAtMs = 0L
     private var pickupWarned = false
     private var routeActions: Set<PathAction> = emptySet()
 
-    fun execute(route: PathingRoute): PathingResult = input.withReleasedInput { executeRoute(route) }
+    init {
+        party?.setBeforeInput {
+            val waypoint = activeWaypoint ?: return@setBeforeInput false
+            val guarded = checkWaypointWorld(waypoint)
+            try {
+                guarded.yielded
+            } finally {
+                guarded.frame.bgr.release()
+            }
+        }
+    }
+
+    fun execute(route: PathingRoute): PathingResult = input.withReleasedInput {
+        try {
+            executeRoute(route)
+        } catch (e: RouteAbortException) {
+            PathingResult(false, e.message ?: "地图追踪已终止。", abortBatch = true)
+        }
+    }
 
     private fun executeRoute(route: PathingRoute): PathingResult {
         if (route.waypoints.isEmpty()) {
@@ -74,17 +99,19 @@ class PathExecutor(
 
         val resolvedRoute = route.withMatchingMethod(settings.mapMatchingMethod)
         log("小地图匹配方式：${resolvedRoute.mapMatchMethod}")
-        val segments = PathingRoutes.segment(resolvedRoute)
         runtime.delay(100)
-        // BGI 只在第一次加载，之后只重置上一位置。地图数据由调用方在整个任务结束时释放
-        Navigation.warmUp(resolvedRoute.mapMatchMethod)
-        val map = MapManager.getMap(resolvedRoute.mapName, resolvedRoute.mapMatchMethod)
-        return runSegments(segments, map)
+        val resolvedMap = map ?: run {
+            // BGI 只在第一次加载，之后只重置上一位置。地图数据由调用方在整个任务结束时释放
+            Navigation.warmUp(resolvedRoute.mapMatchMethod)
+            MapManager.getMap(resolvedRoute.mapName, resolvedRoute.mapMatchMethod)
+        }
+        val segments = PathingRoutes.segment(resolvedRoute, resolvedMap)
+        return runSegments(segments, resolvedMap)
     }
 
     private fun runSegments(
         segments: List<List<WaypointForTrack>>,
-        map: com.bettergi.pocket.pathing.map.SceneMap,
+        map: SceneMap,
     ): PathingResult {
         var allCompleted = true
         var firstFailure: String? = null
@@ -96,7 +123,6 @@ class PathExecutor(
                 try {
                     input.releaseAll()
                     activePoint = 0
-                    resolveAnomalies(null)
                     val segment = segments[segmentIndex]
                     if (segment.first().kind != WaypointKind.Teleport) {
                         Navigation.setPrevPosition(segment.first().imageX.toFloat(), segment.first().imageY.toFloat())
@@ -104,6 +130,7 @@ class PathExecutor(
                     for (pointIndex in segment.indices) {
                         activePoint = pointIndex
                         val waypoint = segment[pointIndex]
+                        activeWaypoint = waypoint
                         closeSkipIfResumed(segmentIndex, pointIndex)
                         input.withReleasedInput {
                             if (waypoint.kind == WaypointKind.Teleport) {
@@ -115,9 +142,12 @@ class PathExecutor(
                                         previous.action == PathAction.PickAround
                                     if (!noDelay) runtime.delay(1000)
                                 }
-                                teleportTo(waypoint, map)
+                                withWaypointWorld(waypoint) { teleportTo(waypoint, map) }
                             } else {
-                                party?.prepare(routeActions)
+                                if (party != null) {
+                                    withWaypointWorld(waypoint) { party.prepare(routeActions) }
+                                    party.consumeYielded()
+                                }
                                 beforeMove(waypoint)
                                 if (waypoint.kind == WaypointKind.Orientation) {
                                     faceTo(waypoint)
@@ -129,7 +159,7 @@ class PathExecutor(
                                 }
                                 if (PathingRoutes.isTargetPoint(waypoint)) {
                                     moveCloseTo(waypoint)
-                                    pickup()
+                                    pickup(waypoint)
                                 }
                                 if (!waypoint.actionCode.isNullOrBlank() && !skipping) {
                                     afterMove(waypoint)
@@ -140,7 +170,8 @@ class PathExecutor(
                     if (segment.last().kind != WaypointKind.Teleport) {
                         input.releaseAll()
                         log("路径段结束，停留拾取")
-                        EndpointPickup.collect(runtime::delay, ::pickup)
+                        val endpoint = segment.last()
+                        EndpointPickup.collect(runtime::delay) { pickup(endpoint) }
                     }
                     completed = true
                     break
@@ -150,9 +181,6 @@ class PathExecutor(
                 } catch (e: NormalEndException) {
                     segmentError = e.message
                     log(e.message ?: "路线结束")
-                    break
-                } catch (e: CancellationException) {
-                    segmentError = "地图追踪被取消。"
                     break
                 } catch (e: RetryNoCountException) {
                     segmentError = e.message
@@ -192,54 +220,131 @@ class PathExecutor(
         party?.invalidate()
     }
 
+    private fun guardedTurn(waypoint: WaypointForTrack): Float? {
+        val guarded = nextGuardedFrame()
+        val miniMap = locator.extract(guarded.frame.bgr)
+        try {
+            if (guarded.yielded) previousPosition = null
+            val position = positionAndTime(guarded.frame, miniMap, waypoint).point
+            if (guarded.yielded && position.isDefault) {
+                throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
+            }
+            if (miniMap == null) return null
+            val target = Navigation.getTargetOrientation(waypoint.imageX, waypoint.imageY, position)
+            return rotate.rotateToApproach(target, miniMap)
+        } finally {
+            miniMap?.release()
+            guarded.frame.bgr.release()
+        }
+    }
+
     private fun faceTo(waypoint: WaypointForTrack) {
-        val position = sample(waypoint).point
-        val target = Navigation.getTargetOrientation(waypoint.imageX, waypoint.imageY, position)
         log("朝向点 ${format(waypoint.gameX)}, ${format(waypoint.gameY)}")
-        waitUntilRotated(target, 2)
+        var attempts = 0
+        try {
+            while (!runtime.cancelled && attempts <= 160) {
+                val diff = guardedTurn(waypoint)
+                if (diff == null || abs(diff) < 2f) {
+                    runtime.delay(500)
+                    return
+                }
+                attempts++
+                runtime.delay(CameraControl.SWIPE_MS + 50)
+            }
+        } finally {
+            input.releaseView()
+        }
+        log("视角转动到目标角度超时，停止转动")
         runtime.delay(500)
     }
 
     private fun moveTo(waypoint: WaypointForTrack, previousWaypoint: WaypointForTrack?) {
-        if (waypoint.moveMode !in listOf(MoveMode.Fly, MoveMode.Climb, MoveMode.Swim)) party?.walk()
-        var sample = sample(waypoint)
-        var position = sample.point
-        var extraMs = sample.extraMs
         log("走向 ${format(waypoint.gameX)}, ${format(waypoint.gameY)}")
-        waitUntilRotated(Navigation.getTargetOrientation(waypoint.imageX, waypoint.imageY, position), 5)
-        val started = nowMs()
+        var position = Point2f.DEFAULT
+        var extraMs = 0
+        var started = nowMs()
         var lastRecord = started
         var sprintHeld = false
         var lastSprintAt = 0L
         val history = ArrayList<Point2f>()
-        var stablePosition = position
+        var stablePosition = Point2f.DEFAULT
         var farCount = 0
         var frame = 0
         var offAngleFrames = 0
         var offAngleSince = 0L
-        input.holdForward()
-        while (!runtime.cancelled) {
-            if (!input.holdForward().succeeded) throw HandledException("摇杆手势派发失败，停止当前任务")
-            frame++
-            if (nowMs() - started > 240_000L) {
-                throw RetryException("路径点执行超时，放弃整条路径")
-            }
-            // 与 BGI 相同：同一帧既定位又算视角，小地图只裁一次
-            val screen = runtime.nextFrame(LocationReport.FRESH_FRAME_TIMEOUT_MS)
-            val miniMap = screen?.let { locator.extract(it.bgr) }
+        var aligned = false
+        var alignmentFrames = 0
+        var walkPrepared = false
+        var reviewed: GuardedFrame? = null
+        fun resetAfterYield() {
+            previousPosition = null
+            history.clear()
+            lastRecord = nowMs()
+            started = lastRecord
+            lastSprintAt = 0L
+            sprintHeld = false
+            offAngleFrames = 0
+            offAngleSince = 0L
+            alignmentFrames = 0
+            aligned = false
+            frame = 0
+            farCount = 0
+            extraMs = 0
+            stablePosition = Point2f.DEFAULT
+            position = Point2f.DEFAULT
+        }
+        while (true) {
+            val guarded = reviewed ?: nextGuardedFrame()
+            reviewed = null
+            val screen = guarded.frame
+            val miniMap = locator.extract(screen.bgr)
             try {
-                sample = positionAndTime(screen, miniMap, waypoint)
+                runtime.delay(0)
+                if (guarded.yielded) resetAfterYield()
+                if (!walkPrepared) {
+                    var yielded = false
+                    if (waypoint.moveMode !in listOf(MoveMode.Fly, MoveMode.Climb, MoveMode.Swim)) {
+                        party?.walk()
+                        yielded = party?.consumeYielded() == true
+                    }
+                    walkPrepared = true
+                    if (yielded) {
+                        resetAfterYield()
+                        continue
+                    }
+                }
+                // 与 BGI 相同：同一帧既定位又算视角，小地图只裁一次
+                val sample = guarded.groundFix?.let { PositionSample(it, 0) }
+                    ?: positionAndTime(screen, miniMap, waypoint)
                 position = sample.point
                 extraMs = sample.extraMs
-                if (extraMs > 0) {
-                    input.holdForward()
-                    extraMs += 1000
+                if (guarded.yielded && position.isDefault) {
+                    throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
                 }
+                frame++
                 val distance = Navigation.getDistance(waypoint.imageX, waypoint.imageY, position)
                 if (distance < 4) {
                     log("到达路径点附近")
                     break
                 }
+                val target = Navigation.getTargetOrientation(waypoint.imageX, waypoint.imageY, position)
+                val diff = if (miniMap != null) rotate.rotateToApproach(target, miniMap) else 0f
+                if (!aligned) {
+                    if (miniMap != null && abs(diff) >= 5f) {
+                        alignmentFrames++
+                        if (alignmentFrames > 160) throw HandledException("视角转动到目标角度超时，停止转动")
+                        runtime.delay(CameraControl.SWIPE_MS + 50)
+                        continue
+                    }
+                    aligned = true
+                    alignmentFrames = 0
+                    input.releaseView()
+                }
+                if (nowMs() - started > 240_000L) {
+                    throw RetryException("路径点执行超时，放弃整条路径")
+                }
+                if (!input.holdForward().succeeded) throw HandledException("摇杆手势派发失败，停止当前任务")
+                if (extraMs > 0) extraMs += 1000
                 if (distance > 500) {
                     farCount++
                     if (farCount > 50) {
@@ -252,7 +357,6 @@ class PathExecutor(
                         log("距离过远 ${format(distance)}，重试")
                     }
                     if (farCount % 10 == 0) {
-                        resolveAnomalies(screen?.bgr)
                         Navigation.setPrevPosition(stablePosition.x, stablePosition.y)
                         runtime.delay(500)
                     }
@@ -290,20 +394,28 @@ class PathExecutor(
                             position = recoveryPosition(waypoint)
                             if (position.isDefault) throw RetryException("回退后定位失败，停止当前行走")
                             stablePosition = position
-                            waitUntilRotated(Navigation.getTargetOrientation(waypoint.imageX, waypoint.imageY, position), 5)
-                            input.holdForward()
+                            if (!rotateToWaypointWithGuard(waypoint, 5)) {
+                                throw RetryException("回退后视角转动失败，停止当前行走")
+                            }
+                            aligned = true
+                            alignmentFrames = 0
                             log("卡死脱离结束，重试当前目标点")
                             continue
                         }
                     }
                 }
-                val target = Navigation.getTargetOrientation(waypoint.imageX, waypoint.imageY, position)
-                if (distance > 10 && waypoint.moveMode == MoveMode.Walk && party?.renewGuardian() == true) {
-                    // 战技会暂停移动并改变朝向，下一帧重新定位、转向。
-                    input.holdForward()
-                    continue
+                if (distance > 10 && waypoint.moveMode == MoveMode.Walk) {
+                    val guardian = party?.renewGuardianOutcome()
+                    if (guardian?.yielded == true) {
+                        resetAfterYield()
+                        continue
+                    }
+                    if (guardian?.performed == true) {
+                        // 战技会暂停移动并改变朝向，下一帧重新定位、转向。
+                        aligned = false
+                        continue
+                    }
                 }
-                val diff = if (miniMap != null) rotate.rotateToApproach(target, miniMap) else 0f
                 if (nowMs() - started > 2_000L && frame >= 5) {
                     if (abs(diff) > 5f) {
                         offAngleFrames++
@@ -314,13 +426,17 @@ class PathExecutor(
                     }
                     if (offAngleFrames >= 3 && offAngleSince > 0L && nowMs() - offAngleSince > 2_000L) {
                         input.releasePad()
-                        waitUntilRotated(target, 2)
-                        input.holdForward()
+                        input.releaseView()
+                        aligned = false
+                        offAngleFrames = 0
+                        offAngleSince = 0L
+                        runtime.delay(50)
+                        continue
                     }
                 }
                 when (waypoint.moveMode) {
                     MoveMode.Fly -> {
-                        val status = screen?.let { vision.motionStatus(it.bgr) } ?: MotionStatus.Unknown
+                        val status = vision.motionStatus(screen.bgr)
                         if (status != MotionStatus.Fly) {
                             input.tapButton(GameButton.Jump)
                             runtime.delay(200)
@@ -359,14 +475,24 @@ class PathExecutor(
                     input.tapButton(GameButton.Gadget)
                     lastGadgetAtMs = nowMs()
                 }
-                if (nowMs() - lastPickupAtMs > PathingSettings.PICKUP_INTERVAL_MS) {
-                    pickup()
+                if (guarded.observation.scene == RouteScene.World &&
+                    nowMs() - lastPickupAtMs > PathingSettings.PICKUP_INTERVAL_MS) {
+                    pickupNow()
                     lastPickupAtMs = nowMs()
                 }
-                runtime.delay(PathingSettings.FRAME_INTERVAL_MS)
+                val review = runtime.review
+                if (review != null) {
+                    val eligible = waypoint.moveMode == MoveMode.Walk && sample.reliable &&
+                        vision.motionStatus(screen.bgr) == MotionStatus.Ground
+                    reviewed = review.afterWalk(runtime, input, screen, PathingSettings.FRAME_INTERVAL_MS, eligible) {
+                        groundFix(it, waypoint)
+                    }
+                } else {
+                    runtime.delay(PathingSettings.FRAME_INTERVAL_MS)
+                }
             } finally {
                 miniMap?.release()
-                screen?.bgr?.release()
+                screen.bgr.release()
             }
         }
         input.releaseAll()
@@ -375,20 +501,41 @@ class PathExecutor(
     /** 在原路线线程上回走，不执行跳跃、攻击、拾取、续盾或再次脱离。 */
     private fun moveBackTo(target: Point2f, waypoint: WaypointForTrack): Boolean {
         val started = nowMs()
+        var rotations = 0
         while (true) {
             runtime.delay(0)
             if (nowMs() - started >= 30_000L) {
                 log("卡死回退超时，停止移动")
                 return false
             }
-            val position = recoveryPosition(waypoint)
-            if (position.isDefault) {
-                log("卡死回退定位失败，停止移动")
-                return false
+            val guarded = nextGuardedFrame()
+            val miniMap = locator.extract(guarded.frame.bgr)
+            var ready = false
+            try {
+                if (guarded.yielded) previousPosition = null
+                val position = positionAndTime(guarded.frame, miniMap, waypoint).point
+                if (guarded.yielded && position.isDefault) {
+                    throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
+                }
+                if (position.isDefault) {
+                    log("卡死回退定位失败，停止移动")
+                    return false
+                }
+                if (Navigation.getDistance(target.x.toDouble(), target.y.toDouble(), position) <= 1.0) return true
+                if (miniMap == null) return false
+                val orientation = Navigation.getTargetOrientation(target.x.toDouble(), target.y.toDouble(), position)
+                val diff = rotate.rotateToApproach(orientation, miniMap)
+                if (abs(diff) < 5f) ready = true else rotations++
+            } finally {
+                miniMap?.release()
+                guarded.frame.bgr.release()
             }
-            if (Navigation.getDistance(target.x.toDouble(), target.y.toDouble(), position) <= 1.0) return true
-            val orientation = Navigation.getTargetOrientation(target.x.toDouble(), target.y.toDouble(), position)
-            if (!rotate.waitUntilRotatedTo(orientation, 5, maxTryTimes = 40)) return false
+            if (!ready) {
+                if (rotations > 40) return false
+                runtime.delay(CameraControl.SWIPE_MS + 50)
+                continue
+            }
+            input.releaseView()
             try {
                 if (!input.holdForward().succeeded) throw HandledException("卡死回退摇杆按下失败")
                 runtime.delay(100)
@@ -402,25 +549,59 @@ class PathExecutor(
     private fun moveCloseTo(waypoint: WaypointForTrack) {
         log("精确接近 ${format(waypoint.gameX)}, ${format(waypoint.gameY)}")
         var steps = 0
-        while (!runtime.cancelled) {
-            steps++
-            if (steps > 25) {
-                log("精确接近超时")
-                break
+        var rotations = 0
+        try {
+            while (!runtime.cancelled) {
+                if (steps >= 25) {
+                    log("精确接近超时")
+                    break
+                }
+                val guarded = nextGuardedFrame()
+                val miniMap = locator.extract(guarded.frame.bgr)
+                var move = false
+                try {
+                    if (guarded.yielded) previousPosition = null
+                    val position = positionAndTime(guarded.frame, miniMap, waypoint).point
+                    if (guarded.yielded && position.isDefault) {
+                        throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
+                    }
+                    if (Navigation.getDistance(waypoint.imageX, waypoint.imageY, position) < 2) {
+                        log("已到达路径点")
+                        break
+                    }
+                    val diff = if (miniMap == null) {
+                        0f
+                    } else {
+                        val target = Navigation.getTargetOrientation(waypoint.imageX, waypoint.imageY, position)
+                        rotate.rotateToApproach(target, miniMap)
+                    }
+                    if (abs(diff) < 2f) {
+                        input.releaseView()
+                        move = true
+                    }
+                } finally {
+                    miniMap?.release()
+                    guarded.frame.bgr.release()
+                }
+                if (!move) {
+                    rotations++
+                    if (rotations > 160) {
+                        log("视角转动到目标角度超时，停止转动")
+                        break
+                    }
+                    runtime.delay(CameraControl.SWIPE_MS + 50)
+                    continue
+                }
+                steps++
+                if (!input.holdForward().succeeded) throw HandledException("精确接近摇杆按下失败")
+                runtime.delay(60)
+                input.releasePad()
+                runtime.delay(20)
             }
-            val position = sample(waypoint).point
-            if (Navigation.getDistance(waypoint.imageX, waypoint.imageY, position) < 2) {
-                log("已到达路径点")
-                break
-            }
-            val target = Navigation.getTargetOrientation(waypoint.imageX, waypoint.imageY, position)
-            waitUntilRotated(target, 2)
-            input.holdForward()
-            runtime.delay(60)
+        } finally {
+            input.releaseView()
             input.releasePad()
-            runtime.delay(20)
         }
-        input.releasePad()
         runtime.delay(1000)
     }
 
@@ -431,7 +612,12 @@ class PathExecutor(
     }
 
     private fun afterMove(waypoint: WaypointForTrack) {
-        waypoint.action?.let { if (PathingParty.elementFor(it) != null) party?.collect(it) }
+        waypoint.action?.let {
+            if (PathingParty.elementFor(it) != null && party != null) {
+                withWaypointWorld(waypoint) { party.collect(it) }
+                party.consumeYielded()
+            }
+        }
         if (waypoint.action == PathAction.UseGadget) {
             useGadget(waypoint)
             runtime.delay(1000)
@@ -441,16 +627,16 @@ class PathExecutor(
     private fun stopFlying(waypoint: WaypointForTrack) {
         val wait = waypoint.actionParams?.toIntOrNull()
         if (wait != null) {
-            input.tapButton(GameButton.Jump)
+            guardedTapButton(waypoint, GameButton.Jump)
             runtime.delay(wait.toLong())
-            input.tapButton(GameButton.Jump)
+            guardedTapButton(waypoint, GameButton.Jump)
             runtime.delay(300)
         }
         log("动作：下落攻击")
-        input.tapButton(GameButton.Attack)
+        guardedTapButton(waypoint, GameButton.Attack)
         var i = 0
         while (i < 50) {
-            if (motion() != MotionStatus.Fly) break
+            if (guardedMotion(waypoint) != MotionStatus.Fly) break
             runtime.delay(300)
             i++
         }
@@ -459,40 +645,103 @@ class PathExecutor(
 
     private fun useGadget(waypoint: WaypointForTrack) {
         log("执行 使用小道具")
-        input.tapButton(GameButton.Gadget)
+        guardedTapButton(waypoint, GameButton.Gadget)
         val params = waypoint.actionParams.orEmpty()
         if (params.contains("not_wait", ignoreCase = true)) {
-            input.tapButton(GameButton.Gadget)
+            guardedTapButton(waypoint, GameButton.Gadget)
         } else {
             // BGI 用 double.TryParse 读最大等待秒数，解析失败时为 0
             var maxWait = 100.0
             if (params.isNotEmpty()) maxWait = params.toDoubleOrNull() ?: 0.0
-            val cd = readGadgetCd()
+            val cd = readGadgetCd(waypoint)
             when {
                 cd != null && cd > 100 -> {
                     log("小道具 CD ${cd} 秒，时间过长，跳过等待")
-                    input.tapButton(GameButton.Gadget)
+                    guardedTapButton(waypoint, GameButton.Gadget)
                 }
                 cd != null && cd > 0 -> {
                     val waitMs = if (cd > maxWait) (maxWait * 1000).toLong() else (cd * 1000).toLong() + 100
                     log("小道具 CD ${cd} 秒，等待")
                     runtime.delay(waitMs)
-                    input.tapButton(GameButton.Gadget)
+                    guardedTapButton(waypoint, GameButton.Gadget)
                 }
-                else -> input.tapButton(GameButton.Gadget)
+                else -> guardedTapButton(waypoint, GameButton.Gadget)
             }
         }
         runtime.delay(300)
     }
 
-    private fun sample(waypoint: WaypointForTrack): PositionSample {
+    private fun nextGuardedFrame(): GuardedFrame {
         val frame = runtime.nextFrame(LocationReport.FRESH_FRAME_TIMEOUT_MS)
-        val miniMap = frame?.let { locator.extract(it.bgr) }
+            ?: throw RouteAbortException("取帧失败，地图追踪已终止。")
+        return routeGuard.guard(frame)
+    }
+
+    private fun <T> withWaypointWorld(waypoint: WaypointForTrack, block: () -> T): T {
+        val guarded = checkWaypointWorld(waypoint)
+        return try {
+            block()
+        } finally {
+            guarded.frame.bgr.release()
+        }
+    }
+
+    private fun checkWaypointWorld(waypoint: WaypointForTrack): GuardedFrame {
+        val guarded = nextGuardedFrame()
+        if (!guarded.yielded) return guarded
         try {
-            return positionAndTime(frame, miniMap, waypoint)
+            val miniMap = locator.extract(guarded.frame.bgr)
+            try {
+                previousPosition = null
+                val position = positionAndTime(guarded.frame, miniMap, waypoint).point
+                if (position.isDefault) {
+                    throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
+                }
+            } finally {
+                miniMap?.release()
+            }
+        } catch (error: Throwable) {
+            guarded.frame.bgr.release()
+            throw error
+        }
+        return guarded
+    }
+
+    private fun guardedTapButton(
+        waypoint: WaypointForTrack,
+        button: GameButton,
+        durationMs: Long? = null,
+    ) {
+        val guarded = checkWaypointWorld(waypoint)
+        try {
+            val result = if (durationMs == null) input.tapButton(button) else input.tapButton(button, durationMs)
+            if (!result.succeeded) throw HandledException("${button.id} 触控失败或按钮未标定")
+        } finally {
+            guarded.frame.bgr.release()
+        }
+    }
+
+    private fun guardedMotion(waypoint: WaypointForTrack): MotionStatus {
+        val guarded = checkWaypointWorld(waypoint)
+        return try {
+            vision.motionStatus(guarded.frame.bgr)
+        } finally {
+            guarded.frame.bgr.release()
+        }
+    }
+
+    /** 复核只读当前帧，禁止复用旧位置或打开大地图兜底。 */
+    private fun groundFix(frame: CapturedBgrFrame, waypoint: WaypointForTrack): Point2f? {
+        if (routeGuard.observe(frame.bgr).scene != RouteScene.World ||
+            vision.motionStatus(frame.bgr) != MotionStatus.Ground) return null
+        val miniMap = locator.extract(frame.bgr)
+        try {
+            val point = positionProbe?.invoke(frame, waypoint) ?: miniMap?.let {
+                Navigation.getPosition(it, waypoint.mapName, waypoint.mapMatchMethod)
+            } ?: return null
+            return point.takeIf { !it.isDefault && Navigation.getDistance(waypoint.imageX, waypoint.imageY, it) <= 500 }
         } finally {
             miniMap?.release()
-            frame?.bgr?.release()
         }
     }
 
@@ -501,16 +750,13 @@ class PathExecutor(
      * 仍走 `misidentification` 的兜底。
      */
     private fun positionAndTime(frame: CapturedBgrFrame?, miniMap: Mat?, waypoint: WaypointForTrack): PositionSample {
-        var position = if (miniMap != null) {
-            Navigation.getPosition(miniMap, waypoint.mapName, waypoint.mapMatchMethod)
-        } else {
-            Point2f.DEFAULT
+        var position = when {
+            frame != null && positionProbe != null -> positionProbe.invoke(frame, waypoint)
+            miniMap != null -> Navigation.getPosition(miniMap, waypoint.mapName, waypoint.mapMatchMethod)
+            else -> Point2f.DEFAULT
         }
+        val detected = !position.isDefault
         var extra = 0
-        if (position.isDefault && frame != null && !vision.isInMainUi(frame.bgr)) {
-            log("小地图定位失败，且当前不是主界面，进入异常处理")
-            resolveAnomalies(frame.bgr)
-        }
         val distance = Navigation.getDistance(waypoint.imageX, waypoint.imageY, position)
         val types = waypoint.misidentification.types
         val unrecognized = position.isDefault && types.contains("unrecognized")
@@ -530,7 +776,8 @@ class PathExecutor(
                     try {
                         val game = teleport.positionFromBigMap(waypoint.mapName)
                         if (game != null) {
-                            position = MapManager.getMap(waypoint.mapName, waypoint.mapMatchMethod)
+                            val scene = map ?: MapManager.getMap(waypoint.mapName, waypoint.mapMatchMethod)
+                            position = scene
                                 .convertGenshinMapCoordinatesToImageCoordinates(game)
                         }
                     } catch (e: CancellationException) {
@@ -547,91 +794,48 @@ class PathExecutor(
         } else {
             previousPosition = position
         }
-        return PositionSample(position, extra)
+        return PositionSample(position, extra, detected && distance <= 500)
     }
 
     /** 卡死脱困用的原始定位，不走识别失败兜底（BGI `TrapEscaper` 直接调 `Navigation.GetPosition`）。 */
     private fun recoveryPosition(waypoint: WaypointForTrack): Point2f {
-        val frame = runtime.nextFrame(LocationReport.FRESH_FRAME_TIMEOUT_MS) ?: return Point2f.DEFAULT
-        return try { locate(frame, waypoint) } finally { frame.bgr.release() }
-    }
-
-    /** 对当前回退帧定位，失败时返回空位置，不能沿用旧位置盲走。 */
-    private fun locate(frame: CapturedBgrFrame, waypoint: WaypointForTrack): Point2f {
-        val miniMap = locator.extract(frame.bgr) ?: return Point2f.DEFAULT
-        try {
-            return Navigation.getPosition(miniMap, waypoint.mapName, waypoint.mapMatchMethod)
-        } finally {
-            miniMap.release()
-        }
-    }
-
-    private fun waitUntilRotated(target: Int, maxDiff: Int) {
-        if (rotate.waitUntilRotatedTo(target, maxDiff)) return
-        resolveAnomalies(null)
-        rotate.waitUntilRotatedTo(target, maxDiff)
-    }
-
-    private fun motion(): MotionStatus {
-        val frame = runtime.nextFrame(LocationReport.FRESH_FRAME_TIMEOUT_MS) ?: return MotionStatus.Unknown
-        try {
-            return vision.motionStatus(frame.bgr)
-        } finally {
-            frame.bgr.release()
-        }
-    }
-
-    private fun readGadgetCd(): Double? {
-        val frame = runtime.nextFrame(LocationReport.FRESH_FRAME_TIMEOUT_MS) ?: return null
-        try {
-            return vision.gadgetCooldownSeconds(frame.bgr)
-        } finally {
-            frame.bgr.release()
-        }
-    }
-
-    private fun resolveAnomalies(frame: Mat?) {
-        val owned = if (frame == null) runtime.nextFrame(LocationReport.FRESH_FRAME_TIMEOUT_MS) else null
-        val mat = frame ?: owned?.bgr ?: return
-        try {
-            val close = vision.closeButton(mat)
-            if (close != null) {
-                // 排除大地图。BGI 在这里直接 return，不再判断剧情
-                if (vision.isInBigMap(mat)) return
-                log("检测到其他界面，点击关闭")
-                input.tapNative(close.first, close.second)
-                runtime.delay(1000)
+        val guarded = nextGuardedFrame()
+        val miniMap = locator.extract(guarded.frame.bgr)
+        return try {
+            if (guarded.yielded) previousPosition = null
+            val position = positionAndTime(guarded.frame, miniMap, waypoint).point
+            if (guarded.yielded && position.isDefault) {
+                throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
             }
+            position
         } finally {
-            owned?.bgr?.release()
+            miniMap?.release()
+            guarded.frame.bgr.release()
         }
-        if (PathingSettings.AUTO_SKIP) autoSkip()
     }
 
-    private fun autoSkip() {
-        val frame = runtime.nextFrame(LocationReport.FRESH_FRAME_TIMEOUT_MS) ?: return
-        val dialogue = try {
-            vision.inDialogue(frame.bgr)
-        } finally {
-            frame.bgr.release()
-        }
-        if (!dialogue) return
-        log("进入剧情，自动点击直到结束")
-        var missed = 0
-        while (!runtime.cancelled && missed <= 10) {
-            val current = runtime.nextFrame(LocationReport.FRESH_FRAME_TIMEOUT_MS) ?: break
-            try {
-                if (vision.inDialogue(current.bgr)) {
-                    missed = 0
-                    val option = vision.lastDialogueOption(current.bgr)
-                    if (option != null) input.tapNative(option.first, option.second)
-                } else {
-                    missed++
-                }
-            } finally {
-                current.bgr.release()
+    private fun rotateToWaypointWithGuard(waypoint: WaypointForTrack, maxDiff: Int): Boolean {
+        var attempts = 0
+        try {
+            while (!runtime.cancelled && attempts < 160) {
+                val diff = guardedTurn(waypoint)
+                if (diff == null) return false
+                if (abs(diff) < maxDiff) return true
+                attempts++
+                runtime.delay(CameraControl.SWIPE_MS + 50)
             }
-            runtime.delay(210)
+            return false
+        } finally {
+            input.releaseView()
+        }
+    }
+
+    private fun readGadgetCd(waypoint: WaypointForTrack): Double? {
+        val guarded = checkWaypointWorld(waypoint)
+        return try {
+            vision.gadgetCooldownSeconds(guarded.frame.bgr)
+        } finally {
+            guarded.frame.bgr.release()
         }
     }
 
@@ -648,7 +852,17 @@ class PathExecutor(
         }
     }
 
-    private fun pickup() {
+    private fun pickup(waypoint: WaypointForTrack) {
+        val guarded = checkWaypointWorld(waypoint)
+        try {
+            if (guarded.observation.scene != RouteScene.World) return
+            pickupNow()
+        } finally {
+            guarded.frame.bgr.release()
+        }
+    }
+
+    private fun pickupNow() {
         val result = input.tapPickup()
         if (result is InputResult.NotCalibrated && !pickupWarned) {
             pickupWarned = true
@@ -672,5 +886,5 @@ class PathExecutor(
 
     private fun format(value: Double): String = String.format(java.util.Locale.US, "%.1f", value)
 
-    private data class PositionSample(val point: Point2f, val extraMs: Int)
+    private data class PositionSample(val point: Point2f, val extraMs: Int, val reliable: Boolean = true)
 }

@@ -3,6 +3,7 @@ package com.bettergi.pocket.pathing.executor
 import com.bettergi.pocket.capture.CapturedBgrFrame
 import com.bettergi.pocket.pathing.PathingTestData
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.BeforeClass
@@ -59,13 +60,47 @@ class PathingRuntimeTest {
         }
     }
 
+    @Test
+    fun `new capture session resets the frame sequence baseline`() {
+        val calls = ArrayList<Triple<Long?, Long, Long>>()
+        val first = frame(5, sessionId = 10L)
+        val second = frame(1, sessionId = 11L)
+        val source = object : PathingFrameSource {
+            private val queued = ArrayDeque(listOf(first, second))
+            override fun isCapturing() = true
+            override fun acquireNewer(afterSequence: Long, timeoutMs: Long): CapturedBgrFrame? =
+                error("runtime must pass capture session identity")
+            override fun acquireNewer(
+                afterSessionId: Long?,
+                afterSequence: Long,
+                timeoutMs: Long,
+            ): CapturedBgrFrame? {
+                calls += Triple(afterSessionId, afterSequence, timeoutMs)
+                return queued.removeFirstOrNull()
+            }
+        }
+        val runtime = PathingRuntime(source, sleep = {}, nanoTime = { 0L })
+
+        val old = runtime.nextFrame(100)!!
+        assertEquals(10L, old.sessionId)
+        assertEquals(5L, old.sequence)
+        old.bgr.release()
+
+        val fresh = runtime.nextFrame(100)!!
+        assertEquals(11L, fresh.sessionId)
+        assertEquals(1L, fresh.sequence)
+        fresh.bgr.release()
+        assertEquals(Triple(10L, 5L, 100L), calls[1])
+        assertFalse(calls[1].first == null)
+    }
+
     private fun idleFrames() = object : PathingFrameSource {
         override fun isCapturing() = false
         override fun acquireNewer(afterSequence: Long, timeoutMs: Long) = null
     }
 
-    private fun frame(sequence: Long): CapturedBgrFrame {
-        return CapturedBgrFrame(1, 1, Mat(1, 1, CvType.CV_8UC3), sequence)
+    private fun frame(sequence: Long, sessionId: Long = 0L): CapturedBgrFrame {
+        return CapturedBgrFrame(1, 1, Mat(1, 1, CvType.CV_8UC3), sequence, sessionId = sessionId)
     }
 
     companion object {

@@ -55,6 +55,10 @@ class RoutesPage(c: Context, private val wide: Boolean, private val state: Route
     private val executeButton = OverlayUi.button(c, "选择路线后执行", true) { attemptExecute() }
     private val warning = OverlayUi.row(c)
     private val warningText = OverlayUi.text(c, "", 11f, R.color.pocket_warning)
+    private val warningAction = OverlayUi.button(c, "去开启") {
+        fix(preflight())
+        refreshPreflight()
+    }
     private val settingsSummary = OverlayUi.button(c, "", click = showSettings)
     private val queuePanel = OverlayUi.column(c)
     private val compactBar = OverlayUi.row(c)
@@ -93,7 +97,7 @@ class RoutesPage(c: Context, private val wide: Boolean, private val state: Route
             minimumHeight = dp(36); setPadding(dp(8), dp(4), dp(4), dp(4)); setBackgroundResource(R.drawable.bg_pocket_warning)
             addView(OverlayUi.icon(c, R.drawable.ic_ui_warning, R.color.pocket_warning), LayoutParams(dp(16), dp(16)))
             addView(warningText, LayoutParams(0, -2, 1f).apply { marginStart = dp(4) })
-            addView(OverlayUi.button(c, "去开启") { fix(preflight()) }.apply { tag = "fix" })
+            addView(warningAction)
         }
         queuePanel.addView(warning, LayoutParams(-1, -2).apply { setMargins(dp(12), 0, dp(12), dp(4)) })
         if (wide) {
@@ -154,7 +158,13 @@ class RoutesPage(c: Context, private val wide: Boolean, private val state: Route
     fun refreshPreflight() {
         val check = preflight(); warning.visibility = if (check.ready) GONE else VISIBLE
         warningText.text = check.reason
-        warning.findViewWithTag<View>("fix").visibility = if (check.action == null) GONE else VISIBLE
+        warningAction.text = when (check.action) {
+            PathingPreflight.Action.Accessibility -> "去连接"
+            PathingPreflight.Action.InputRecovery -> "恢复输入"
+            PathingPreflight.Action.UsageAccess -> "可选授权"
+            else -> "去开启"
+        }
+        warningAction.visibility = if (check.action == null) GONE else VISIBLE
         executeButton.isEnabled = selection.isNotEmpty() && catalog != null && check.ready
         executeButton.setTextColor(androidx.core.content.ContextCompat.getColor(context,
             if (executeButton.isEnabled) R.color.pocket_on_primary else R.color.pocket_text_disabled))

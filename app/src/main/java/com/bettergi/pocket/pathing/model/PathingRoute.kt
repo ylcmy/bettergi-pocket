@@ -79,11 +79,13 @@ enum class MoveMode(val code: String) {
     Fly("fly"),
     Jump("jump"),
     Swim("swim"),
+    Unknown("unknown"),
     ;
 
     companion object {
         fun fromCode(code: String?): MoveMode {
-            return entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: Walk
+            if (code.isNullOrBlank()) return Walk
+            return entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: Unknown
         }
     }
 }
@@ -136,6 +138,7 @@ data class PathingRoute(
 data class PathingResult(
     val isSuccess: Boolean,
     val errorMessage: String?,
+    val abortBatch: Boolean = false,
 )
 
 object PathingRoutes {

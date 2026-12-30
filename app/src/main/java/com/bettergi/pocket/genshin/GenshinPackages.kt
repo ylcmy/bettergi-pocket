@@ -10,6 +10,12 @@ object GenshinPackages {
         "com.miHoYo.ys.mi",
     )
 
+    private val supportedGamePackages: Set<String> = CANDIDATES.toSet()
+
+    /** 只允许这些精确客户端进入输入许可；宽松匹配仅用于安装发现和界面提示。 */
+    fun isSupportedGamePackage(packageName: String?): Boolean =
+        packageName != null && packageName in supportedGamePackages
+
     fun isGenshinPackage(packageName: String?): Boolean {
         if (packageName.isNullOrBlank()) return false
         if (CANDIDATES.any { it.equals(packageName, ignoreCase = true) }) return true
