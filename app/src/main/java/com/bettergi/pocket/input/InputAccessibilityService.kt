@@ -9,6 +9,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Binder
+import android.os.IBinder
 import android.os.Build
 import android.os.Bundle
 import android.os.DeadObjectException
@@ -42,7 +44,52 @@ import java.util.concurrent.atomic.AtomicBoolean
 data class InputRecoveryState(val required: Boolean, val reason: String?, val reconnected: Boolean = false)
 data class InputReadiness(val ready: Boolean, val reason: String? = null)
 
+internal class InputPeerWatch(
+    private val authority: InputPermitAuthority,
+    private val onLost: (InputBatch) -> Unit,
+) {
+    private var current: Link? = null
+
+    private inner class Link(val peer: IBinder, val permit: InputPermit) : IBinder.DeathRecipient {
+        override fun binderDied() {
+            synchronized(this@InputPeerWatch) {
+                if (current !== this) return
+                current = null
+                authority.revoke(permit)
+            }
+            // 主进程可能在撤销和清理两次 RPC 之间退出。
+            onLost(permit.batch)
+        }
+    }
+
+    @Synchronized
+    fun attach(peer: IBinder, permit: InputPermit): Boolean {
+        if (authority.activePermit() != permit) return false
+        clear()
+        val link = Link(peer, permit)
+        current = link
+        return try {
+            peer.linkToDeath(link, 0)
+            true
+        } catch (_: RemoteException) {
+            link.binderDied()
+            false
+        }
+    }
+
+    @Synchronized
+    fun clear() {
+        val old = current ?: return
+        current = null
+        old.peer.unlinkToDeath(old, 0)
+    }
+}
+
 class InputAccessibilityService : AccessibilityService() {
+    private val peerWatch = InputPeerWatch(permitAuthority) { batch ->
+        releaseRevoked(batch)
+        requestMainStop("主进程连接断开")
+    }
     private var composer: GestureComposer? = null
     private var connectionId: String? = null
     private var usageExecutor: ExecutorService? = null
@@ -168,6 +215,7 @@ class InputAccessibilityService : AccessibilityService() {
             debugForegroundPackage = null
             captureLiveness.reset()
             connectionId?.let(permitAuthority::disconnect)
+            peerWatch.clear()
             connectionId?.let(foregroundEvidence::disconnect)
             composer?.onConnectionLost()
             touchSafety.onChange = null
@@ -526,6 +574,8 @@ class InputAccessibilityService : AccessibilityService() {
         private const val KEY_CONNECTION_ID = "connection_id"
         private const val KEY_REVIEW_PREVIOUS = "review_previous"
         private const val KEY_REVIEW_DEADLINE = "review_deadline_elapsed_ms"
+        private val mainPeer = Binder()
+        private const val KEY_MAIN_PEER = "main_peer"
         private const val KEY_BATCH_ID = "batch_id"
         private const val KEY_TASK = "task"
         private const val KEY_PACKAGE = "package_name"
@@ -847,6 +897,7 @@ class InputAccessibilityService : AccessibilityService() {
         ): PermitGrant {
             if (composer() != null) return openPermitLocal(task, batchId, boundPackage, review)
             val extras = Bundle().apply {
+                putBinder(KEY_MAIN_PEER, mainPeer)
                 putString(KEY_TASK, task.name)
                 putLong(KEY_BATCH_ID, batchId)
                 if (boundPackage != null) putString(KEY_PACKAGE, boundPackage)
@@ -1345,7 +1396,14 @@ class InputAccessibilityService : AccessibilityService() {
                     ?: return openPermitBundle(PermitGrant(reason = "缺少复核前许可"))
                 PermitReview(previous, extras.getLong(KEY_REVIEW_DEADLINE))
             } else null
+            val peer = extras.getBinder(KEY_MAIN_PEER)
+                ?: return openPermitBundle(PermitGrant(reason = "缺少主进程连接"))
+            val service = instance ?: return openPermitBundle(PermitGrant(reason = "无障碍未连接"))
             val grant = openPermitLocal(task, batchId, boundPackage, review)
+            val permit = grant.permit ?: return openPermitBundle(grant)
+            if (!service.peerWatch.attach(peer, permit)) {
+                return openPermitBundle(PermitGrant(reason = "主进程连接失效"))
+            }
             return openPermitBundle(grant)
         }
 

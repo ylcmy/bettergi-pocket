@@ -3,6 +3,8 @@ package com.bettergi.pocket.input
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
+import android.os.Binder
+import android.os.IBinder
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -644,6 +646,34 @@ class GestureReleaseInstrumentedTest {
         h.finish()
         assertFalse(h.composer.releaseConfirmed())
         assertTrue(h.composer.manualRecoveryRequired())
+    }
+
+    @Test
+    fun mainPeerDeathRevokesOnlyItsRouteAndLiftsWithoutWaitingForCaptureTimeout() {
+        val h = Harness()
+        val deaths = mutableListOf<IBinder.DeathRecipient>()
+        val peer = object : IBinder by Binder() {
+            override fun linkToDeath(recipient: IBinder.DeathRecipient, flags: Int) {
+                deaths += recipient
+            }
+            override fun unlinkToDeath(recipient: IBinder.DeathRecipient, flags: Int) = true
+        }
+        val watch = InputPeerWatch(h.authority) { batch ->
+            h.composer.releaseBatch(batch.connectionId, batch.batchId)
+        }
+        assertTrue(watch.attach(peer, h.permit))
+        val route = h.authority.open(InputTask.PATHING, 101L).permit!!
+        assertTrue(watch.attach(peer, route))
+        assertEquals(DispatchReceipt.ACCEPTED, h.composer.padHold(route, 100, 100))
+        h.finish()
+        deaths.first().binderDied()
+        assertTrue(h.authority.validate(route))
+        assertTrue(h.pending.isEmpty())
+        deaths.last().binderDied()
+        assertFalse(h.authority.validate(route))
+        assertFalse(h.pending.single().gesture.getStroke(0).willContinue())
+        h.finish()
+        assertTrue(h.composer.releaseConfirmed())
     }
 
     @Test
