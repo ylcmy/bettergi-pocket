@@ -22,5 +22,5 @@ interface TouchClient {
     /** 让行前撤销当前动作许可、丢弃排队动作并确认触点已释放。 */
     fun revokePermitAndRelease(timeoutMs: Long = 3000L): Boolean = releaseAllAndWait(timeoutMs)
     /** 为让行后的对话或路线动作重新取得许可。单许可客户端返回 false。 */
-    fun reopenPermit(): Boolean = true
+    fun reopenPermit(deadlineElapsedMs: Long? = null): Boolean = true
 }

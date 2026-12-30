@@ -67,18 +67,23 @@ internal class InputPermitAuthority(
     fun open(task: InputTask, batchId: Long): PermitGrant = open(task, batchId, "")
 
     @Synchronized
-    fun open(task: InputTask, batchId: Long, packageName: String): PermitGrant {
+    fun open(
+        task: InputTask,
+        batchId: Long,
+        packageName: String,
+        canGrant: () -> Boolean = { true },
+    ): PermitGrant {
         val connection = connectionId ?: return PermitGrant(reason = "无障碍未连接")
         active?.let { current ->
             if (current.task == task && current.batchId == batchId) {
                 if (current.packageName != packageName) return PermitGrant(reason = "操作批次已绑定其他客户端")
-                return if (validate(current)) PermitGrant(current) else PermitGrant(reason = "输入许可条件不满足")
+                return if (validate(current) && canGrant()) PermitGrant(current) else PermitGrant(reason = "输入许可条件不满足")
             }
         }
         if (batchId in revokedBatches) return PermitGrant(reason = "操作批次已撤销")
         if (!inputAllowed()) return PermitGrant(reason = "输入尚未恢复")
         val permit = InputPermit(connection, batchId, task, packageName)
-        if (!permitAllowed(permit)) return PermitGrant(reason = "输入许可条件不满足")
+        if (!permitAllowed(permit) || !canGrant()) return PermitGrant(reason = "输入许可条件不满足")
         active?.let { revokedBatches += it.batchId }
         active = permit
         return PermitGrant(permit)

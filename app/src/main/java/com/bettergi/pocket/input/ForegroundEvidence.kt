@@ -77,27 +77,71 @@ data class CaptureEvidenceSnapshot(
     val lastArrivalElapsedMs: Long? = null,
 )
 
+internal const val REVIEW_WINDOW_MS = 1_000L
+
+data class PermitReview(val previous: InputPermit, val deadlineElapsedMs: Long)
+
 internal class ForegroundPermitGuard(
     private val evidence: ForegroundEvidenceAuthority,
     private val permits: InputPermitAuthority,
-    private val onRevoked: (String) -> Unit,
+    private val onRevoked: (String, Long) -> Unit,
 ) {
+    // 主进程可能在两次读取之间错过切出，保留原批次的复核资格直到失效或被消费。
+    private var pending: PermitReview? = null
+
     inline fun <T> refresh(update: () -> T): T {
         // A late refresh must not hide an expired frame or window before revocation.
         enforce()
         return update().also { enforce() }
     }
 
+    @Synchronized
+    fun reopen(review: PermitReview, batchId: Long): PermitGrant {
+        val saved = pending
+        if (saved == null || saved.previous != review.previous) return PermitGrant(reason = "前台复核已失效")
+        pending = null
+        val deadline = minOf(saved.deadlineElapsedMs, review.deadlineElapsedMs)
+        return permits.open(InputTask.PATHING, batchId, saved.previous.packageName) {
+            permits.currentConnectionId() == saved.previous.connectionId &&
+                permits.activePermit() == null && evidence.nowElapsedMs() < deadline
+        }
+    }
+
+    @Synchronized
     fun enforce() {
-        val active = permits.activePermit() ?: return
+        val active = permits.activePermit()
+        if (active == null) {
+            val review = pending ?: return
+            val state = evidence.snapshot()
+            if (state.connectionId != review.previous.connectionId ||
+                evidence.nowElapsedMs() >= review.deadlineElapsedMs) {
+                pending = null
+                return
+            }
+            if (state.status == ForegroundStatus.BACKGROUND ||
+                state.reasonCode == ForegroundReason.LOCK_SCREEN ||
+                (state.status == ForegroundStatus.FOREGROUND && state.packageName != review.previous.packageName)) {
+                pending = null
+                onRevoked(state.reason, -1L)
+            }
+            return
+        }
+        pending = null
         val reason = evidence.businessInputBlockReason(active.packageName) ?: return
-        if (permits.revoke(active)) onRevoked(reason)
+        val state = evidence.snapshot()
+        if (!permits.revoke(active)) return
+        val unknown = state.status == ForegroundStatus.UNKNOWN &&
+            state.reasonCode != ForegroundReason.LOCK_SCREEN && state.reasonCode != ForegroundReason.NOT_CONNECTED
+        if (unknown && active.task == InputTask.PATHING) {
+            pending = PermitReview(active, state.observedAtElapsedMs + REVIEW_WINDOW_MS)
+        }
+        onRevoked(reason, if (unknown) state.observedAtElapsedMs else -1L)
     }
 }
 
 class ForegroundEvidenceAuthority(
     private val selfPackage: String,
-    private val nowElapsedMs: () -> Long,
+    internal val nowElapsedMs: () -> Long,
     private val windowEvidenceTtlMs: Long = 1_500L,
     private val usageSignalTtlMs: Long = 3_000L,
     private val usageQueryMaxAgeMs: Long = 3_000L,

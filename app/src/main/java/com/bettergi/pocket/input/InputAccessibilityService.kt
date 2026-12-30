@@ -306,7 +306,7 @@ class InputAccessibilityService : AccessibilityService() {
         }
     }
 
-    private val foregroundGuard = ForegroundPermitGuard(foregroundEvidence, permitAuthority) { reason ->
+    private val foregroundGuard = ForegroundPermitGuard(foregroundEvidence, permitAuthority) { reason, unknownAt ->
         if (Looper.myLooper() == Looper.getMainLooper()) {
             composer?.releaseAll()
         } else {
@@ -314,10 +314,7 @@ class InputAccessibilityService : AccessibilityService() {
                 if (instance === this) composer?.releaseAll()
             }
         }
-        val state = foregroundEvidence.snapshot()
-        val reviewable = state.status == ForegroundStatus.UNKNOWN &&
-            state.reasonCode != ForegroundReason.LOCK_SCREEN && state.reasonCode != ForegroundReason.NOT_CONNECTED
-        requestMainStop(reason, if (reviewable) state.observedAtElapsedMs else -1L)
+        requestMainStop(reason, unknownAt)
     }
 
     private fun currentDisplaySize(): IntSize? {
@@ -509,6 +506,8 @@ class InputAccessibilityService : AccessibilityService() {
         private const val METHOD_DEBUG_FOREGROUND_RESET = "debug.foreground.reset"
         private const val KEY_CONNECTED = "connected"
         private const val KEY_CONNECTION_ID = "connection_id"
+        private const val KEY_REVIEW_PREVIOUS = "review_previous"
+        private const val KEY_REVIEW_DEADLINE = "review_deadline_elapsed_ms"
         private const val KEY_BATCH_ID = "batch_id"
         private const val KEY_TASK = "task"
         private const val KEY_PACKAGE = "package_name"
@@ -820,12 +819,17 @@ class InputAccessibilityService : AccessibilityService() {
             task: InputTask,
             batchId: Long,
             boundPackage: String? = null,
+            review: PermitReview? = null,
         ): PermitGrant {
-            if (composer() != null) return openPermitLocal(task, batchId, boundPackage)
+            if (composer() != null) return openPermitLocal(task, batchId, boundPackage, review)
             val extras = Bundle().apply {
                 putString(KEY_TASK, task.name)
                 putLong(KEY_BATCH_ID, batchId)
                 if (boundPackage != null) putString(KEY_PACKAGE, boundPackage)
+                if (review != null) {
+                    putBundle(KEY_REVIEW_PREVIOUS, permitBundle(review.previous))
+                    putLong(KEY_REVIEW_DEADLINE, review.deadlineElapsedMs)
+                }
             }
             val bundle = remoteCall(METHOD_PERMIT_OPEN, extras)
                 ?: return PermitGrant(reason = "无障碍桥接不可用")
@@ -1266,7 +1270,16 @@ class InputAccessibilityService : AccessibilityService() {
             task: InputTask,
             batchId: Long,
             boundPackage: String?,
+            review: PermitReview?,
         ): PermitGrant {
+            if (review != null) {
+                val service = instance ?: return PermitGrant(reason = "无障碍未连接")
+                if (task != InputTask.PATHING || boundPackage != review.previous.packageName ||
+                    SystemClock.elapsedRealtime() >= review.deadlineElapsedMs ||
+                    !service.inputReadinessLocal(boundPackage).ready
+                ) return PermitGrant(reason = "复核条件不满足")
+                return service.foregroundGuard.reopen(review, batchId)
+            }
             val existing = permitAuthority.activePermit()
             if (existing != null && existing.task == task && existing.batchId == batchId) {
                 if (boundPackage != null && existing.packageName != boundPackage) {
@@ -1315,7 +1328,12 @@ class InputAccessibilityService : AccessibilityService() {
             }
             val batchId = extras.getLong(KEY_BATCH_ID)
             val boundPackage = extras.getString(KEY_PACKAGE)?.takeIf { it.isNotBlank() }
-            val grant = openPermitLocal(task, batchId, boundPackage)
+            val review = if (extras.containsKey(KEY_REVIEW_PREVIOUS) || extras.containsKey(KEY_REVIEW_DEADLINE)) {
+                val previous = extras.getBundle(KEY_REVIEW_PREVIOUS).permitOrNull()
+                    ?: return openPermitBundle(PermitGrant(reason = "缺少复核前许可"))
+                PermitReview(previous, extras.getLong(KEY_REVIEW_DEADLINE))
+            } else null
+            val grant = openPermitLocal(task, batchId, boundPackage, review)
             return openPermitBundle(grant)
         }
 

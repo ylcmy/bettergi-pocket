@@ -11,6 +11,7 @@ import com.bettergi.pocket.input.InputRecoveryState
 import com.bettergi.pocket.input.InputSession
 import com.bettergi.pocket.input.InputTask
 import com.bettergi.pocket.input.MainInputChannel
+import com.bettergi.pocket.input.PermitReview
 import com.bettergi.pocket.input.sharedInputChannel
 import com.bettergi.pocket.pathing.executor.ForegroundReview
 import com.bettergi.pocket.pathing.executor.LocationReadout
@@ -303,9 +304,14 @@ class PathingController(
             var outcome: String? = null
             var session: InputSession? = null
             var runTouch: TouchClient? = touch
-            val rotated = RotatingTouchClient(reopen = reopen@{
+            val rotated = RotatingTouchClient(reopen = reopen@{ deadline ->
                 if (runtime.cancelled) return@reopen null
-                val nextSession = inputChannel.open(InputTask.PATHING, boundPackage) ?: return@reopen null
+                val nextSession = if (deadline == null) {
+                    inputChannel.open(InputTask.PATHING, boundPackage)
+                } else {
+                    val previous = session?.permit ?: return@reopen null
+                    inputChannel.reopen(PermitReview(previous, deadline))
+                } ?: return@reopen null
                 if (!nextSession.isActive()) {
                     nextSession.cancel()
                     return@reopen null
@@ -316,12 +322,14 @@ class PathingController(
                     nextSession.cancel()
                     return@reopen null
                 }
-                if (!nextTouch.releaseAllAndWait()) {
+                // 复核已确认旧批次抬手，且无障碍端发证时再次确认空闲。
+                if (deadline == null && !nextTouch.releaseAllAndWait()) {
                     nextSession.cancel()
                     return@reopen null
                 }
                 synchronized(lock) {
-                    if (runtime.cancelled || !nextSession.isActive()) {
+                    if (runtime.cancelled || !nextSession.isActive() ||
+                        (deadline != null && SystemClock.elapsedRealtime() >= deadline)) {
                         nextSession.cancel()
                         return@reopen null
                     }

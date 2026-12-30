@@ -9,6 +9,8 @@ import com.bettergi.pocket.input.InputTask
 import com.bettergi.pocket.input.MainInputChannel
 import com.bettergi.pocket.input.PermitGrant
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -79,7 +81,33 @@ class RouteTouchPermitTest {
         }
     }
 
-    private class RecordingBridge : InputBridge {
+    @Test
+    fun `review stops waiting while old batch still has its full safety cleanup`() {
+        val finish = CountDownLatch(1)
+        val started = CountDownLatch(1)
+        val bridge = object : RecordingBridge() {
+            override fun releaseBatch(scope: InputBatch, timeoutMs: Long): Boolean {
+                assertEquals(3000L, timeoutMs)
+                started.countDown()
+                return finish.await(3, TimeUnit.SECONDS)
+            }
+        }
+        val channel = MainInputChannel(bridge)
+        try {
+            val session = channel.open(InputTask.PATHING)!!
+            val start = System.nanoTime()
+            assertFalse(AccessibilityTouchClient(session).revokePermitAndRelease(40))
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 500)
+            assertTrue(started.await(1, TimeUnit.SECONDS))
+            finish.countDown()
+            assertTrue(session.cancelAndWait())
+        } finally {
+            finish.countDown()
+            channel.close()
+        }
+    }
+
+    private open class RecordingBridge : InputBridge {
         val events = CopyOnWriteArrayList<String>()
         val openedPackages = CopyOnWriteArrayList<String?>()
         private var active: InputPermit? = null

@@ -224,6 +224,7 @@ class PathExecutorRouteYieldTest {
         val h = Harness(List(15) { FrameState(atTarget = it >= 2) }, review = true)
         val result = h.executor.execute(h.route)
         assertTrue(result.errorMessage, result.isSuccess)
+        assertEquals(11100L, h.touch.reopenDeadline)
         val events = h.events.filter { it == "padHold" || it == "revoke" || it == "reopen" || it.startsWith("locate") }
         assertEquals(listOf("locate:1", "padHold", "revoke", "locate:2", "locate:3", "reopen"), events)
     }
@@ -396,7 +397,11 @@ class PathExecutorRouteYieldTest {
             if (!revokeResult) return false
             return releaseAllAndWait(timeoutMs)
         }
-        override fun reopenPermit(): Boolean = record("reopen", reopenResult)
+        var reopenDeadline: Long? = null
+        override fun reopenPermit(deadlineElapsedMs: Long?): Boolean {
+            reopenDeadline = deadlineElapsedMs
+            return record("reopen", reopenResult)
+        }
 
         private fun record(name: String, ok: Boolean = true): Boolean {
             events += name

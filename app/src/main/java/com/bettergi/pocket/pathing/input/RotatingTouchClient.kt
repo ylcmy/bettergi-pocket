@@ -2,7 +2,7 @@ package com.bettergi.pocket.pathing.input
 
 /** 路线让行时切换许可批次；旧批次释放结果保持幂等。 */
 internal class RotatingTouchClient(
-    private val reopen: () -> TouchClient?,
+    private val reopen: (Long?) -> TouchClient?,
 ) : TouchClient {
     private var current: TouchClient? = null
     private var confirmedReleased = false
@@ -36,9 +36,9 @@ internal class RotatingTouchClient(
         return ok
     }
 
-    override fun reopenPermit(): Boolean {
+    override fun reopenPermit(deadlineElapsedMs: Long?): Boolean {
         if (current != null) return true
-        val next = reopen() ?: return false
+        val next = reopen(deadlineElapsedMs) ?: return false
         current = next
         confirmedReleased = false
         return true

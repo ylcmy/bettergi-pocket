@@ -40,7 +40,7 @@ class AccessibilityTouchClient(
 
     override fun revokePermitAndRelease(timeoutMs: Long): Boolean = session.cancelAndWait(timeoutMs)
 
-    override fun reopenPermit(): Boolean = false
+    override fun reopenPermit(deadlineElapsedMs: Long?): Boolean = false
 
     private fun dispatch(gesture: InputGesture): Boolean {
         val receipt = try {

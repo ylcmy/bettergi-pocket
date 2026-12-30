@@ -1,8 +1,10 @@
 package com.bettergi.pocket.input
 
+import android.net.Uri
 import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.bettergi.pocket.capture.CaptureLivenessEvent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
@@ -13,6 +15,48 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class ForegroundEvidenceInstrumentedTest {
+    @Test
+    fun bridgeReviewCannotOutliveItsDeadlineOrAnInterveningClientSwitch() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        InputAccessibilityService.attach(context)
+        val game = "com.miHoYo.Yuanshen"
+        val uri = Uri.parse("content://${context.packageName}.a11y")
+        val channel = MainInputChannel(AccessibilityInputBridge)
+        try {
+            assertTrue(InputAccessibilityService.enableDebugForegroundForTest(game, true))
+            val first = channel.open(InputTask.PATHING, game)!!
+            val id = context.contentResolver.call(uri, "status", null, null)!!.getLong("capture_session_id")
+            assertTrue(id > 0)
+            fun visibility(visible: Boolean) {
+                assertTrue(InputAccessibilityService.sendCaptureLivenessEvent(CaptureLivenessEvent.Visibility(id, visible)))
+            }
+            visibility(false)
+            assertTrue(first.cancelAndWait(500))
+            visibility(true)
+            val readyBy = SystemClock.elapsedRealtime() + 1000
+            while (!InputAccessibilityService.inputReadiness(game).ready && SystemClock.elapsedRealtime() < readyBy) {
+                SystemClock.sleep(10)
+            }
+            assertTrue(InputAccessibilityService.inputReadiness(game).ready)
+            val expired = PermitReview(first.permit, SystemClock.elapsedRealtime())
+            assertNull(AccessibilityInputBridge.reopenPermit(expired, first.permit.batchId + 100).permit)
+
+            val session = channel.open(InputTask.PATHING, game)!!
+            val deadline = SystemClock.elapsedRealtime() + 1000
+            visibility(false)
+            assertTrue(session.cancelAndWait(500))
+            visibility(true)
+            assertTrue(InputAccessibilityService.enableDebugForegroundForTest("com.miHoYo.GenshinImpact", true))
+            assertTrue(InputAccessibilityService.enableDebugForegroundForTest(game, true))
+            assertTrue(InputAccessibilityService.inputReadiness(game).ready)
+            assertTrue(SystemClock.elapsedRealtime() < deadline)
+            assertNull(channel.reopen(PermitReview(session.permit, deadline)))
+        } finally {
+            InputAccessibilityService.disableDebugForegroundForTest()
+            channel.close()
+        }
+    }
+
     @Test
     fun bridgeReportsForegroundCaptureBindingAndRevokesOnLoss() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext

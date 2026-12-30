@@ -12,6 +12,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MainInputChannelTest {
+    @Test
+    fun `timed out route open cannot reach the bridge when its queued rpc runs late`() {
+        val bridge = RecordingBridge()
+        val queued = ArrayDeque<Runnable>()
+        val channel = MainInputChannel(bridge, controlExecutor = { it.run() }, rpcExecutor = { queued.add(it) })
+        assertNull(channel.open(InputTask.PATHING, "com.miHoYo.Yuanshen", 10))
+        queued.removeFirst().run()
+        assertTrue(bridge.events.isEmpty())
+    }
+
+    @Test
+    fun `review expiry during rpc scheduling prevents any bridge application`() {
+        val bridge = RecordingBridge()
+        var now = 1990L
+        val channel = MainInputChannel(
+            bridge, controlExecutor = { it.run() }, rpcExecutor = { now = 2000L; it.run() },
+            nowElapsedMs = { now },
+        )
+        val previous = InputPermit("conn-1", 1, InputTask.PATHING, "com.miHoYo.Yuanshen")
+        assertNull(channel.reopen(PermitReview(previous, 2000)))
+        assertTrue(bridge.events.isEmpty())
+    }
+
+    @Test
+    fun `caller cannot receive a session when delivery crosses the review deadline`() {
+        val bridge = RecordingBridge()
+        var now = 1990L
+        val channel = MainInputChannel(
+            bridge, batchIds = { 2L }, controlExecutor = { it.run(); now = 2000L },
+            rpcExecutor = { it.run() }, nowElapsedMs = { now },
+        )
+        val previous = InputPermit("conn-1", 1, InputTask.PATHING, "com.miHoYo.Yuanshen")
+        assertNull(channel.reopen(PermitReview(previous, 2000)))
+        assertEquals(listOf("review:2000", "revoke:PATHING:2", "cleanup:2"), bridge.events)
+    }
+
     private class RecordingBridge : InputBridge {
         val events = CopyOnWriteArrayList<String>()
         var dispatchGate: CountDownLatch? = null
@@ -39,6 +75,11 @@ class MainInputChannelTest {
             openGate?.await(5, TimeUnit.SECONDS)
             if (locked) return PermitGrant(reason = "输入尚未恢复")
             return PermitGrant(InputPermit(serviceConnection, batchId, task).also { activePermit = it })
+        }
+
+        override fun reopenPermit(review: PermitReview, batchId: Long): PermitGrant {
+            events += "review:${review.deadlineElapsedMs}"
+            return PermitGrant(review.previous.copy(batchId = batchId))
         }
 
         override fun revokePermit(permit: InputPermit): Boolean {

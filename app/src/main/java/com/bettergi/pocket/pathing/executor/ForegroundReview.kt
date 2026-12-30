@@ -4,6 +4,7 @@ import com.bettergi.pocket.capture.CapturedBgrFrame
 import com.bettergi.pocket.input.ForegroundReason
 import com.bettergi.pocket.input.ForegroundState
 import com.bettergi.pocket.input.ForegroundStatus
+import com.bettergi.pocket.input.REVIEW_WINDOW_MS
 import com.bettergi.pocket.pathing.common.Point2f
 import com.bettergi.pocket.pathing.input.GameInput
 import com.bettergi.pocket.pathing.input.TouchReleaseException
@@ -82,16 +83,16 @@ class ForegroundReview(
         fun remaining(): Long {
             runtime.delay(0)
             val elapsed = now() - checkNotNull(firstUnknown)
-            if (elapsed !in 0L until 1000L) abort()
-            return 1000L - elapsed
+            if (elapsed !in 0L until REVIEW_WINDOW_MS) abort()
+            return REVIEW_WINDOW_MS - elapsed
         }
         if (!input.revokeRouteActions(remaining())) throw TouchReleaseException()
         while (true) {
-            val left = remaining()
+            remaining()
             val state = foreground()
             if (matches(state)) break
             if (!canWait(state)) abort()
-            runtime.delay(minOf(left, 25L))
+            runtime.delay(minOf(remaining(), 25L))
         }
         // 前台恢复后再失焦必须终止批次，不能沿用本次复核。
         synchronized(this) { walkingSince = null }
@@ -110,12 +111,14 @@ class ForegroundReview(
                 if (!matches(foreground())) abort()
                 remaining()
                 if (index == 1) {
-                    if (!input.reopenRouteActions()) abort()
+                    val deadline = checkNotNull(firstUnknown) + REVIEW_WINDOW_MS
+                    if (!input.reopenRouteActions(deadline)) abort()
                     try {
                         if (!matches(foreground())) abort()
                         remaining()
                     } catch (e: Exception) {
-                        if (!input.revokeRouteActions()) throw TouchReleaseException()
+                        val left = (deadline - now()).coerceAtLeast(0L)
+                        if (!input.revokeRouteActions(left)) throw TouchReleaseException()
                         throw e
                     }
                     retained = true
