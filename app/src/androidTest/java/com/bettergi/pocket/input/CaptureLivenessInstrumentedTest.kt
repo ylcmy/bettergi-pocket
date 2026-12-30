@@ -34,13 +34,7 @@ class CaptureLivenessInstrumentedTest {
             SystemClock.sleep(50)
         }
         assertTrue("请先连接无障碍服务", InputAccessibilityService.isConnected())
-        if (InputAccessibilityService.inputRecoveryState().required) {
-            assertTrue("人工确认触控正常后才能恢复", InputAccessibilityService.recoverInput())
-        }
-        assertTrue(
-            "capture liveness probe needs synthetic foreground window",
-            InputAccessibilityService.enableDebugForegroundForTest(withCaptureFrames = false),
-        )
+        assertTrue("需要人工确认触控正常后恢复", !InputAccessibilityService.inputRecoveryState().required)
     }
 
     private fun startSession(): CaptureSessionInfo {
@@ -102,9 +96,10 @@ class CaptureLivenessInstrumentedTest {
         try {
             ActivityScenario.launch(GestureProbeActivity::class.java).use { scenario ->
                 SystemClock.sleep(300)
+                scenario.onActivity { assertTrue(it.enableProbe("com.miHoYo.Yuanshen", false)) }
                 sendFrame(session, 1L)
                 permit = InputAccessibilityService.openPermit(
-                    InputTask.PATHING,
+                    InputTask.DEBUG,
                     nextBatch.incrementAndGet(),
                 ).permit
                 assertNotNull(permit)
@@ -128,7 +123,7 @@ class CaptureLivenessInstrumentedTest {
                 val permitDeadline = SystemClock.uptimeMillis() + 1_000L
                 while (recoveredPermit == null && SystemClock.uptimeMillis() < permitDeadline) {
                     recoveredPermit = InputAccessibilityService.openPermit(
-                        InputTask.PATHING,
+                        InputTask.DEBUG,
                         nextBatch.incrementAndGet(),
                     ).permit
                     if (recoveredPermit == null) SystemClock.sleep(20)
@@ -163,9 +158,10 @@ class CaptureLivenessInstrumentedTest {
         try {
             ActivityScenario.launch(GestureProbeActivity::class.java).use { scenario ->
                 SystemClock.sleep(300)
+                scenario.onActivity { assertTrue(it.enableProbe("com.miHoYo.Yuanshen", false)) }
                 sendFrame(session, 1L)
                 permit = InputAccessibilityService.openPermit(
-                    InputTask.PATHING,
+                    InputTask.DEBUG,
                     nextBatch.incrementAndGet(),
                 ).permit!!
                 assertEquals(

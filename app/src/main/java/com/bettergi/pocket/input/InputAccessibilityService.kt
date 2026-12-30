@@ -53,6 +53,8 @@ class InputAccessibilityService : AccessibilityService() {
     private var debugForegroundPackage: String? = null
     @Volatile
     private var debugCaptureFrames = false
+    @Volatile
+    private var debugFocus: ParcelFileDescriptor? = null
     private var debugCaptureSessionId = 0L
     private var debugSessionCounter = 0L
     private var debugCaptureSequence = 0L
@@ -78,8 +80,7 @@ class InputAccessibilityService : AccessibilityService() {
         nowElapsedMs = { SystemClock.elapsedRealtime() },
         scheduler = captureScheduler,
         onStalled = {
-            permitAuthority.revokeActive()
-            composer?.releaseAll()
+            revokeAndRelease()
             requestMainStop("屏幕采集超时")
         },
     )
@@ -155,14 +156,16 @@ class InputAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {
         foregroundEvidence.windowChanged(null, false)
         foregroundEvidence.observeWindows(null, emptyList())
-        permitAuthority.revokeActive()
-        composer?.releaseAll()
+        revokeAndRelease()
         requestMainStop("无障碍输入被中断")
     }
 
     private fun clearInstance() {
         if (instance === this) {
             captureHandler.removeCallbacks(foregroundPoll)
+            debugFocus?.close()
+            debugFocus = null
+            debugForegroundPackage = null
             captureLiveness.reset()
             connectionId?.let(permitAuthority::disconnect)
             connectionId?.let(foregroundEvidence::disconnect)
@@ -200,11 +203,7 @@ class InputAccessibilityService : AccessibilityService() {
     private fun onCaptureSessionStarted(info: CaptureSessionInfo) {
         if (!captureLiveness.onSessionStarted(info)) return
         foregroundEvidence.onCaptureSessionStarted(info, SystemClock.elapsedRealtime())
-        permitAuthority.revokeActive()
-        captureHandler.post {
-            if (instance !== this) return@post
-            composer?.releaseAll()
-        }
+        revokeAndRelease()
     }
 
     private fun onCaptureFrame(metadata: CaptureFrameMetadata) {
@@ -217,11 +216,7 @@ class InputAccessibilityService : AccessibilityService() {
     private fun onCaptureSessionStopped(sessionId: Long) {
         if (!captureLiveness.onSessionStopped(sessionId)) return
         foregroundEvidence.onCaptureSessionStopped(sessionId, SystemClock.elapsedRealtime())
-        permitAuthority.revokeActive()
-        captureHandler.post {
-            if (instance !== this) return@post
-            composer?.releaseAll()
-        }
+        revokeAndRelease()
     }
 
     private fun onCaptureVisibility(sessionId: Long, visible: Boolean) {
@@ -233,8 +228,14 @@ class InputAccessibilityService : AccessibilityService() {
     private fun refreshForegroundNow(notify: Boolean = true) {
         val now = SystemClock.elapsedRealtime()
         val displaySize = currentDisplaySize()
+        val locked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false ||
+            getSystemService(android.os.PowerManager::class.java)?.isInteractive != true
         val debugPackage = debugForegroundPackage
-        if (debugPackage != null && BuildConfig.DEBUG) {
+        if (BuildConfig.DEBUG && debugPackage != null) {
+            if (locked || debugFocus?.writerPresent() != true) {
+                disableDebugEvidence()
+                return
+            }
             if (debugCaptureFrames && displaySize != null) {
                 if (debugCaptureSessionId == 0L || debugCaptureSize != displaySize) {
                     if (debugCaptureSessionId > 0L) {
@@ -286,8 +287,6 @@ class InputAccessibilityService : AccessibilityService() {
             return
         }
 
-        val locked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false ||
-            getSystemService(android.os.PowerManager::class.java)?.isInteractive != true
         val state = foregroundGuard.refresh { foregroundEvidence.observeProjection(displaySize, locked) }
         publishForeground(state, notify)
     }
@@ -306,14 +305,18 @@ class InputAccessibilityService : AccessibilityService() {
         }
     }
 
-    private val foregroundGuard = ForegroundPermitGuard(foregroundEvidence, permitAuthority) { reason, unknownAt ->
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            composer?.releaseAll()
-        } else {
-            captureHandler.post {
-                if (instance === this) composer?.releaseAll()
-            }
+    private fun revokeAndRelease() {
+        permitAuthority.revokeActive()?.let { releaseRevoked(it.batch) }
+    }
+
+    private fun releaseRevoked(batch: InputBatch) {
+        captureHandler.post {
+            if (instance === this) composer?.releaseBatch(batch.connectionId, batch.batchId)
         }
+    }
+
+    private val foregroundGuard = ForegroundPermitGuard(foregroundEvidence, permitAuthority) { batch, reason, unknownAt ->
+        releaseRevoked(batch)
         requestMainStop(reason, unknownAt)
     }
 
@@ -421,11 +424,21 @@ class InputAccessibilityService : AccessibilityService() {
         return UsageQueryOutcome(success = true, observation = observation)
     }
 
-    private fun enableDebugEvidence(packageName: String, withCaptureFrames: Boolean): Boolean {
-        if (!BuildConfig.DEBUG || !GenshinPackages.isSupportedGamePackage(packageName)) return false
+    private fun enableDebugEvidence(
+        packageName: String,
+        withCaptureFrames: Boolean,
+        focus: ParcelFileDescriptor,
+    ): Boolean {
+        if (!BuildConfig.DEBUG || !GenshinPackages.isSupportedGamePackage(packageName) || !focus.writerPresent()) {
+            focus.close()
+            return false
+        }
         if (debugCaptureSessionId > 0L) {
             onCaptureSessionStopped(DEBUG_CAPTURE_SESSION_BASE + debugCaptureSessionId)
         }
+        revokeAndRelease()
+        debugFocus?.close()
+        debugFocus = focus
         debugForegroundPackage = packageName
         debugCaptureFrames = withCaptureFrames
         debugCaptureSessionId = 0L
@@ -440,7 +453,13 @@ class InputAccessibilityService : AccessibilityService() {
         if (debugCaptureSessionId > 0L) {
             onCaptureSessionStopped(DEBUG_CAPTURE_SESSION_BASE + debugCaptureSessionId)
         }
+        if (debugForegroundPackage != null) {
+            foregroundEvidence.observeWindows(null, emptyList())
+            revokeAndRelease()
+        }
         debugForegroundPackage = null
+        debugFocus?.close()
+        debugFocus = null
         debugCaptureFrames = false
         debugCaptureSessionId = 0L
         debugCaptureSequence = 0L
@@ -476,7 +495,6 @@ class InputAccessibilityService : AccessibilityService() {
         const val EXTRA_UNKNOWN_AT = "foreground_unknown_elapsed_ms"
         private const val AUTHORITY_SUFFIX = ".a11y"
         private const val METHOD_STATUS = "status"
-        private const val METHOD_CLICK = "click"
         private const val METHOD_PAD_HOLD = "pad.hold"
         private const val METHOD_PAD_RELEASE = "pad.release"
         private const val METHOD_BUTTON_DOWN = "button.down"
@@ -576,7 +594,10 @@ class InputAccessibilityService : AccessibilityService() {
                 touchSafety.forceRecovery(reason)
             },
             permitAllowed = { permit ->
-                GenshinPackages.isSupportedGamePackage(permit.packageName) &&
+                (BuildConfig.DEBUG || permit.task != InputTask.DEBUG) &&
+                    (instance?.debugForegroundPackage == null ||
+                        (permit.task == InputTask.DEBUG && instance?.debugFocus?.writerPresent() == true)) &&
+                    GenshinPackages.isSupportedGamePackage(permit.packageName) &&
                     currentInputBlockReason(permit.packageName, SystemClock.elapsedRealtime()) == null
             },
         )
@@ -615,7 +636,7 @@ class InputAccessibilityService : AccessibilityService() {
             if (appContext == null) return false
             val local = instance
             if (local != null) {
-                return local.composer?.recoverInput() == true
+                return local.debugForegroundPackage == null && local.composer?.recoverInput() == true
             }
             return remoteCall(METHOD_RECOVER_INPUT)?.getBoolean(KEY_OK, false) == true
         }
@@ -720,14 +741,15 @@ class InputAccessibilityService : AccessibilityService() {
         }
 
         internal fun enableDebugForegroundForTest(
+            focus: ParcelFileDescriptor,
             packageName: String = GenshinPackages.CANDIDATES.first(),
             withCaptureFrames: Boolean = false,
         ): Boolean {
             if (!BuildConfig.DEBUG) return false
-            instance?.let { return it.enableDebugEvidence(packageName, withCaptureFrames) }
             val extras = Bundle().apply {
                 putString(KEY_PACKAGE, packageName)
                 putBoolean(KEY_DEBUG_CAPTURE, withCaptureFrames)
+                putParcelable(KEY_ACTION_GRANT, focus)
             }
             return remoteCall(METHOD_DEBUG_FOREGROUND, extras)?.getBoolean(KEY_OK, false) == true
         }
@@ -933,13 +955,6 @@ class InputAccessibilityService : AccessibilityService() {
             }
         }
 
-        fun click(permit: InputPermit, x: Int, y: Int, durationMs: Long = 50L): DispatchReceipt {
-            val extras = pointBundle(x, y).apply { putLong(KEY_DURATION, durationMs) }
-            return dispatchCall(permit, METHOD_CLICK, extras) { composer, granted ->
-                composer.tap(granted, x, y, durationMs)
-            }
-        }
-
         fun handleBridgeCall(method: String, extras: Bundle?): Bundle {
             return when (method) {
                 METHOD_STATUS -> Bundle().apply {
@@ -983,24 +998,18 @@ class InputAccessibilityService : AccessibilityService() {
                 METHOD_DEBUG_FOREGROUND -> {
                     val service = instance
                     val pkg = extras?.getString(KEY_PACKAGE)
-                    val ok = BuildConfig.DEBUG && service != null && pkg != null &&
-                        service.enableDebugEvidence(
-                            pkg,
-                            extras.getBoolean(KEY_DEBUG_CAPTURE, false),
-                        )
+                    @Suppress("DEPRECATION")
+                    val focus = extras?.getParcelable<ParcelFileDescriptor>(KEY_ACTION_GRANT)
+                    if (!BuildConfig.DEBUG || service == null || pkg == null || focus == null) {
+                        focus?.close()
+                        return okBundle(false)
+                    }
+                    val ok = service.enableDebugEvidence(pkg, extras.getBoolean(KEY_DEBUG_CAPTURE, false), focus)
                     okBundle(ok)
                 }
                 METHOD_DEBUG_FOREGROUND_RESET -> {
                     val service = instance
                     okBundle(BuildConfig.DEBUG && service != null && service.disableDebugEvidence())
-                }
-                METHOD_CLICK -> handleDispatch(extras) { composer, permit ->
-                    composer.tap(
-                        permit,
-                        extras.int(KEY_X),
-                        extras.int(KEY_Y),
-                        extras.long(KEY_DURATION, 50L),
-                    )
                 }
                 METHOD_PAD_HOLD -> handleDispatch(extras) { composer, permit ->
                     composer.padHold(permit, extras.int(KEY_X), extras.int(KEY_Y))
@@ -1080,7 +1089,7 @@ class InputAccessibilityService : AccessibilityService() {
                 )
                 METHOD_RECOVER_INPUT -> {
                     val service = instance
-                    val ok = service?.composer?.recoverInput() == true
+                    val ok = service?.debugForegroundPackage == null && service?.composer?.recoverInput() == true
                     okBundle(ok)
                 }
                 METHOD_CAPTURE_SESSION -> {
@@ -1510,6 +1519,18 @@ class InputAccessibilityService : AccessibilityService() {
             putLong(KEY_ACTION_BATCH_ID, envelope.batch.batchId)
         }
 
+        private fun ParcelFileDescriptor.writerPresent(): Boolean {
+            val poll = StructPollfd().apply {
+                fd = fileDescriptor
+                events = OsConstants.POLLIN.toShort()
+            }
+            return try {
+                poll.fd.valid() && Os.poll(arrayOf(poll), 0) == 0
+            } catch (_: android.system.ErrnoException) {
+                false
+            }
+        }
+
         private fun Bundle?.realtimeActionEnvelopeOrNull(reader: ParcelFileDescriptor?): RealtimeActionEnvelope? {
             if (this == null || reader == null ||
                 !containsKey(KEY_ACTION_CAPTURE_SESSION_ID) ||
@@ -1528,15 +1549,7 @@ class InputAccessibilityService : AccessibilityService() {
             if (!containsKey(KEY_GRANT_EPOCH)) return null
             val grantFeature = getString(KEY_GRANT_FEATURE) ?: return null
             val grant = RealtimeGrant(getLong(KEY_GRANT_EPOCH), grantFeature) {
-                val poll = StructPollfd().apply {
-                    fd = reader.fileDescriptor
-                    events = OsConstants.POLLIN.toShort()
-                }
-                try {
-                    poll.fd.valid() && Os.poll(arrayOf(poll), 0) == 0
-                } catch (_: android.system.ErrnoException) {
-                    false
-                }
+                reader.writerPresent()
             }
             return RealtimeActionEnvelope(
                 grant = grant,

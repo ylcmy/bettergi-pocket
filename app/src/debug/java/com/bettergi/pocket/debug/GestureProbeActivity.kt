@@ -3,8 +3,10 @@ package com.bettergi.pocket.debug
 import android.app.Activity
 import android.graphics.Color
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.view.MotionEvent
 import android.widget.TextView
+import com.bettergi.pocket.input.InputAccessibilityService
 
 /** 仅 Debug 的真实输入回归界面，接收测试触控，避免向原神注入压力测试动作。 */
 class GestureProbeActivity : Activity() {
@@ -27,6 +29,32 @@ class GestureProbeActivity : Activity() {
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.rgb(20, 35, 45))
         })
+    }
+
+    private var focusWriter: ParcelFileDescriptor? = null
+
+    fun enableProbe(game: String, withCaptureFrames: Boolean): Boolean {
+        if (!hasWindowFocus()) return false
+        val (reader, writer) = ParcelFileDescriptor.createPipe()
+        focusWriter?.close()
+        focusWriter = writer
+        return reader.use { InputAccessibilityService.enableDebugForegroundForTest(it, game, withCaptureFrames) }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) endProbe()
+    }
+
+    override fun onPause() {
+        endProbe()
+        super.onPause()
+    }
+
+    private fun endProbe() {
+        focusWriter?.close() ?: return
+        focusWriter = null
+        InputAccessibilityService.disableDebugForegroundForTest()
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {

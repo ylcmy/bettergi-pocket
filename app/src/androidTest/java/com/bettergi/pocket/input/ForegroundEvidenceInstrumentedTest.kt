@@ -2,29 +2,53 @@ package com.bettergi.pocket.input
 
 import android.net.Uri
 import android.os.SystemClock
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.bettergi.pocket.capture.CaptureLivenessEvent
+import com.bettergi.pocket.debug.GestureProbeActivity
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class ForegroundEvidenceInstrumentedTest {
+    private lateinit var scenario: ActivityScenario<GestureProbeActivity>
+
+    @Before
+    fun launchProbe() {
+        scenario = ActivityScenario.launch(GestureProbeActivity::class.java)
+        val deadline = SystemClock.uptimeMillis() + 5000
+        InputAccessibilityService.attach(InstrumentationRegistry.getInstrumentation().targetContext)
+        while (!InputAccessibilityService.isConnected() && SystemClock.uptimeMillis() < deadline) {
+            SystemClock.sleep(50)
+        }
+        scenario.onActivity { assertTrue(it.hasWindowFocus()) }
+    }
+
+    @After
+    fun closeProbe() = scenario.close()
+
+    private fun enableProbe(game: String) {
+        scenario.onActivity { assertTrue(it.enableProbe(game, true)) }
+    }
+
     @Test
-    fun bridgeReviewCannotOutliveItsDeadlineOrAnInterveningClientSwitch() {
+    fun debugPermitCannotBePromotedToRouteReview() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         InputAccessibilityService.attach(context)
         val game = "com.miHoYo.Yuanshen"
         val uri = Uri.parse("content://${context.packageName}.a11y")
         val channel = MainInputChannel(AccessibilityInputBridge)
         try {
-            assertTrue(InputAccessibilityService.enableDebugForegroundForTest(game, true))
-            val first = channel.open(InputTask.PATHING, game)!!
+            enableProbe(game)
+            val first = channel.open(InputTask.DEBUG, game)!!
             val id = context.contentResolver.call(uri, "status", null, null)!!.getLong("capture_session_id")
             assertTrue(id > 0)
             fun visibility(visible: Boolean) {
@@ -41,13 +65,13 @@ class ForegroundEvidenceInstrumentedTest {
             val expired = PermitReview(first.permit, SystemClock.elapsedRealtime())
             assertNull(AccessibilityInputBridge.reopenPermit(expired, first.permit.batchId + 100).permit)
 
-            val session = channel.open(InputTask.PATHING, game)!!
+            val session = channel.open(InputTask.DEBUG, game)!!
             val deadline = SystemClock.elapsedRealtime() + 1000
             visibility(false)
             assertTrue(session.cancelAndWait(500))
             visibility(true)
-            assertTrue(InputAccessibilityService.enableDebugForegroundForTest("com.miHoYo.GenshinImpact", true))
-            assertTrue(InputAccessibilityService.enableDebugForegroundForTest(game, true))
+            enableProbe("com.miHoYo.GenshinImpact")
+            enableProbe(game)
             assertTrue(InputAccessibilityService.inputReadiness(game).ready)
             assertTrue(SystemClock.elapsedRealtime() < deadline)
             assertNull(channel.reopen(PermitReview(session.permit, deadline)))
@@ -59,16 +83,8 @@ class ForegroundEvidenceInstrumentedTest {
 
     @Test
     fun bridgeReportsForegroundCaptureBindingAndRevokesOnLoss() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        InputAccessibilityService.attach(context)
-        val connectionDeadline = SystemClock.uptimeMillis() + 5000L
-        while (!InputAccessibilityService.isConnected() && SystemClock.uptimeMillis() < connectionDeadline) {
-            SystemClock.sleep(50)
-        }
         assertTrue("请先连接无障碍服务", InputAccessibilityService.isConnected())
-        if (InputAccessibilityService.inputRecoveryState().required) {
-            assertTrue(InputAccessibilityService.recoverInput())
-        }
+        assertTrue("需要人工确认触控正常后恢复", !InputAccessibilityService.inputRecoveryState().required)
         assertTrue(InputAccessibilityService.disableDebugForegroundForTest())
 
         val withoutGame = InputAccessibilityService.foregroundState()
@@ -83,12 +99,7 @@ class ForegroundEvidenceInstrumentedTest {
 
         var permit: InputPermit? = null
         try {
-            assertTrue(
-                InputAccessibilityService.enableDebugForegroundForTest(
-                    "com.miHoYo.Yuanshen",
-                    withCaptureFrames = true,
-                ),
-            )
+            enableProbe("com.miHoYo.Yuanshen")
             val state = InputAccessibilityService.foregroundState()
             assertEquals(ForegroundStatus.FOREGROUND, state.status)
             assertEquals("com.miHoYo.Yuanshen", state.packageName)
@@ -96,22 +107,24 @@ class ForegroundEvidenceInstrumentedTest {
             val readiness = InputAccessibilityService.inputReadiness("com.miHoYo.Yuanshen")
             assertTrue(readiness.reason ?: "input should be ready", readiness.ready)
 
+            assertNull(InputAccessibilityService.openPermit(InputTask.PATHING, 9100L).permit)
+            assertNull(InputAccessibilityService.openPermit(InputTask.REALTIME, 9104L).permit)
             permit = InputAccessibilityService.openPermit(
-                InputTask.PATHING,
+                InputTask.DEBUG,
                 9102L,
                 "com.miHoYo.Yuanshen",
             ).permit
             assertNotNull(permit)
             assertEquals("com.miHoYo.Yuanshen", permit!!.packageName)
             val mismatched = InputAccessibilityService.openPermit(
-                InputTask.PATHING,
+                InputTask.DEBUG,
                 9103L,
                 "com.miHoYo.GenshinImpact",
             )
             assertNull(mismatched.permit)
             assertTrue(mismatched.reason?.contains("绑定") == true)
 
-            assertTrue(InputAccessibilityService.disableDebugForegroundForTest())
+            scenario.close()
             val lost = InputAccessibilityService.foregroundState()
             assertNotEquals(ForegroundStatus.FOREGROUND, lost.status)
             assertEquals(
@@ -124,9 +137,6 @@ class ForegroundEvidenceInstrumentedTest {
                 InputAccessibilityService.revokePermit(it)
             }
             InputAccessibilityService.disableDebugForegroundForTest()
-            if (InputAccessibilityService.inputRecoveryState().required) {
-                InputAccessibilityService.recoverInput()
-            }
         }
     }
 }

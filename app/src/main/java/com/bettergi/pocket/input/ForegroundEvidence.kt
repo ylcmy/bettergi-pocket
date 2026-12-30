@@ -84,7 +84,7 @@ data class PermitReview(val previous: InputPermit, val deadlineElapsedMs: Long)
 internal class ForegroundPermitGuard(
     private val evidence: ForegroundEvidenceAuthority,
     private val permits: InputPermitAuthority,
-    private val onRevoked: (String, Long) -> Unit,
+    private val onRevoked: (InputBatch, String, Long) -> Unit,
 ) {
     // 主进程可能在两次读取之间错过切出，保留原批次的复核资格直到失效或被消费。
     private var pending: PermitReview? = null
@@ -124,7 +124,7 @@ internal class ForegroundPermitGuard(
                 state.reasonCode == ForegroundReason.LOCK_SCREEN ||
                 (state.status == ForegroundStatus.FOREGROUND && state.packageName != review.previous.packageName)) {
                 pending = null
-                onRevoked(state.reason, -1L)
+                onRevoked(review.previous.batch, state.reason, -1L)
             } else if (state.status == ForegroundStatus.FOREGROUND) {
                 foregroundRestored = true
             }
@@ -140,7 +140,7 @@ internal class ForegroundPermitGuard(
             foregroundRestored = false
             pending = PermitReview(active, state.observedAtElapsedMs + REVIEW_WINDOW_MS)
         }
-        onRevoked(reason, if (unknown) state.observedAtElapsedMs else -1L)
+        onRevoked(active.batch, reason, if (unknown) state.observedAtElapsedMs else -1L)
     }
 }
 
