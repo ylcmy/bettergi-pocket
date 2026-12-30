@@ -1,5 +1,6 @@
 package com.bettergi.pocket.pathing.party
 
+import android.app.UiAutomation
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
@@ -26,7 +27,8 @@ class OverlayStatusInstrumentedTest {
     @Test fun showsProgressAndStopsFromStatusBar() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val c = instrumentation.targetContext
-        instrumentation.uiAutomation.executeShellCommand("appops set ${c.packageName} SYSTEM_ALERT_WINDOW allow").use {
+        val automation = instrumentation.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
+        automation.executeShellCommand("appops set ${c.packageName} SYSTEM_ALERT_WINDOW allow").use {
             java.io.FileInputStream(it.fileDescriptor).use { stream -> stream.readBytes() }
         }
         val prefs = c.getSharedPreferences("overlay_window", Context.MODE_PRIVATE)
@@ -37,7 +39,7 @@ class OverlayStatusInstrumentedTest {
         fun root(): View = field("rootView") as View
         fun snapshot(name: String) {
             SystemClock.sleep(150)
-            val bitmap = instrumentation.uiAutomation.takeScreenshot()
+            val bitmap = automation.takeScreenshot()
             File(c.getExternalFilesDir(null), name).outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
             bitmap.recycle()
         }
@@ -108,7 +110,8 @@ class OverlayStatusInstrumentedTest {
     fun showsRecoveryReasonAndRechecksAfterExplicitRecovery() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val c = instrumentation.targetContext
-        instrumentation.uiAutomation.executeShellCommand("appops set ${c.packageName} SYSTEM_ALERT_WINDOW allow").use {
+        val automation = instrumentation.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
+        automation.executeShellCommand("appops set ${c.packageName} SYSTEM_ALERT_WINDOW allow").use {
             java.io.FileInputStream(it.fileDescriptor).use { stream -> stream.readBytes() }
         }
         val prefs = c.getSharedPreferences("overlay_window", Context.MODE_PRIVATE)

@@ -1,5 +1,6 @@
 package com.bettergi.pocket.input
 
+import android.app.UiAutomation
 import android.net.Uri
 import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
@@ -29,11 +30,7 @@ class GestureStreamInstrumentedTest {
 
     private fun connectAndConfirmIdle(scenario: ActivityScenario<GestureProbeActivity>) {
         InputAccessibilityService.attach(InstrumentationRegistry.getInstrumentation().targetContext)
-        val connectedDeadline = SystemClock.uptimeMillis() + 5000L
-        while (!InputAccessibilityService.isConnected() && SystemClock.uptimeMillis() < connectedDeadline) {
-            SystemClock.sleep(50)
-        }
-        assertTrue("请先连接无障碍服务", InputAccessibilityService.isConnected())
+        awaitConnection(true)
         assertTrue("需要人工确认触控正常后恢复", !InputAccessibilityService.inputRecoveryState().required)
         scenario.onActivity { assertTrue(it.enableProbe("com.miHoYo.Yuanshen", true)) }
         val grant = InputAccessibilityService.openPermit(
@@ -42,6 +39,29 @@ class GestureStreamInstrumentedTest {
         )
         assertTrue(grant.reason ?: "无法取得输入许可", grant.permit != null)
         permit = grant.permit!!
+    }
+
+    private fun reconnectAndRecover() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        // UiAutomation 默认暂停其他无障碍服务，切回共存模式触发真实重绑。
+        try {
+            instrumentation.getUiAutomation(0)
+            awaitConnection(false)
+        } finally {
+            instrumentation.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
+        }
+        awaitConnection(true)
+        val state = InputAccessibilityService.inputRecoveryState()
+        assertTrue(state.required && state.reconnected)
+        assertTrue(InputAccessibilityService.recoverInput())
+    }
+
+    private fun awaitConnection(expected: Boolean) {
+        val deadline = SystemClock.uptimeMillis() + 5000L
+        while (InputAccessibilityService.isConnected() != expected && SystemClock.uptimeMillis() < deadline) {
+            SystemClock.sleep(50)
+        }
+        assertEquals(expected, InputAccessibilityService.isConnected())
     }
 
     private fun accepted(receipt: DispatchReceipt): Boolean = receipt == DispatchReceipt.ACCEPTED
@@ -162,7 +182,8 @@ class GestureStreamInstrumentedTest {
             assertFalse("探针不能解除恢复锁", InputAccessibilityService.recoverInput())
             assertTrue(InputAccessibilityService.inputRecoveryState().required)
             assertTrue(InputAccessibilityService.disableDebugForegroundForTest())
-            assertTrue(InputAccessibilityService.recoverInput())
+            assertFalse("故障前的连接不能清锁", InputAccessibilityService.recoverInput())
+            reconnectAndRecover()
             scenario.onActivity { assertTrue(it.enableProbe("com.miHoYo.Yuanshen", true)) }
             assertFalse(InputAccessibilityService.inputRecoveryState().required)
             val grant = InputAccessibilityService.openPermit(InputTask.DEBUG, 701L)
@@ -171,7 +192,7 @@ class GestureStreamInstrumentedTest {
         } finally {
             scenario.close()
             if (InputAccessibilityService.inputRecoveryState().reason == "桥接失败后的安全锁定") {
-                InputAccessibilityService.recoverInput()
+                reconnectAndRecover()
             }
             fresh?.let {
                 InputAccessibilityService.releaseBatchAndWait(it.batch, 3000L)
@@ -274,7 +295,7 @@ class GestureStreamInstrumentedTest {
             } finally {
                 InputAccessibilityService.disableDebugForegroundForTest()
                 if (InputAccessibilityService.inputRecoveryState().reason == "并发回退锁") {
-                    InputAccessibilityService.recoverInput()
+                    reconnectAndRecover()
                 }
                 InputAccessibilityService.revokePermit(permit)
             }

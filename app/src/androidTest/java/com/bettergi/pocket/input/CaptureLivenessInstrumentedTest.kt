@@ -94,7 +94,6 @@ class CaptureLivenessInstrumentedTest {
         var recoveredPermit: InputPermit? = null
         try {
             withHeldProbe(session) { scenario, held ->
-
                 waitForPointer(scenario, present = false, timeoutMs = 1_800L)
                 assertEquals(
                     DispatchReceipt.NOT_ACCEPTED,
@@ -138,7 +137,6 @@ class CaptureLivenessInstrumentedTest {
         val session = startSession()
         try {
             withHeldProbe(session) { scenario, held ->
-
                 repeat(8) { index ->
                     SystemClock.sleep(100)
                     sendFrame(session, index + 2L)

@@ -53,9 +53,9 @@ class GestureReleaseInstrumentedTest {
         var failure: RuntimeException? = null
         var composer = onMain { newComposer() }
         private fun newComposer() = GestureComposer(Handler(Looper.getMainLooper()), { gesture, callback, _ ->
-                failure?.let { throw it }
-                if (accept) pending.addLast(Dispatch(gesture, callback!!))
-                accept
+            failure?.let { throw it }
+            if (accept) pending.addLast(Dispatch(gesture, callback!!))
+            accept
         }, safety, authority, captureHoldGate)
 
         private val connection = authority.connect()
