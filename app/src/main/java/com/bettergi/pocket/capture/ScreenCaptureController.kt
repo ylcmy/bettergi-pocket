@@ -24,6 +24,24 @@ import com.bettergi.pocket.recognition.opencv.MatOps
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
+internal class CaptureRotationListener(
+    private val rotation: () -> Int?,
+    private val renew: () -> Unit,
+) : DisplayManager.DisplayListener {
+    private var previous = rotation()
+
+    override fun onDisplayChanged(displayId: Int) {
+        if (displayId != Display.DEFAULT_DISPLAY) return
+        val current = rotation()
+        if (previous == current) return
+        previous = current
+        renew()
+    }
+
+    override fun onDisplayAdded(displayId: Int) = Unit
+    override fun onDisplayRemoved(displayId: Int) = Unit
+}
+
 private data class DisplaySpec(
     val width: Int,
     val height: Int,
@@ -77,6 +95,8 @@ class ScreenCaptureController private constructor(
     private val recoveryRunnable = Runnable { recoverStalledReader() }
 
     private var mediaProjection: MediaProjection? = null
+    private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+    private var rotationListener: CaptureRotationListener? = null
     private var virtualDisplay: VirtualDisplay? = null
     private val imageReaderSlot = CaptureReaderSlot<ImageReader> { it.close() }
     private var closed = false
@@ -150,6 +170,10 @@ class ScreenCaptureController private constructor(
                 this.callback = callback
                 try {
                     projection.registerCallback(callback, mainHandler)
+                    rotationListener = CaptureRotationListener(
+                        { displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.rotation },
+                        { renewSession(CaptureStopReason.ROTATED) },
+                    ).also { displayManager.registerDisplayListener(it, mainHandler) }
                     val spec = defaultDisplaySpec()
                     densityDpi = spec.densityDpi
                     if (!createVirtualDisplayLocked(
@@ -284,7 +308,7 @@ class ScreenCaptureController private constructor(
     }
 
     /**
-     * 无障碍重连后丢弃旧会话和旧画面，使用新的 ImageReader 建立新会话。
+     * 旋转或无障碍重连后丢弃旧会话和旧画面，使用新的 ImageReader 建立新会话。
      * 新会话在收到真正的首帧前不会向调用方提供画面。
      */
     fun renewSession(reason: CaptureStopReason = CaptureStopReason.RECONNECTED): Boolean {
@@ -568,6 +592,8 @@ class ScreenCaptureController private constructor(
         reason: CaptureStopReason,
         events: MutableList<CaptureLivenessEvent>,
     ) {
+        rotationListener?.let(displayManager::unregisterDisplayListener)
+        rotationListener = null
         frameWorker.removeCallbacks(recoveryRunnable)
         try {
             virtualDisplay?.release()
@@ -662,7 +688,6 @@ class ScreenCaptureController private constructor(
     }
 
     private fun defaultDisplaySpec(): DisplaySpec {
-        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
             ?: error("DEFAULT_DISPLAY is missing")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

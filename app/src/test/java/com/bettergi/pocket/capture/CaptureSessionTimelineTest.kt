@@ -8,6 +8,23 @@ import org.junit.Test
 
 class CaptureSessionTimelineTest {
     @Test
+    fun `half turn renews capture even when dimensions remain identical`() {
+        var rotation = 0
+        var id = 0L
+        val timeline = CaptureSessionTimeline({ 10L }, { ++id })
+        timeline.start(100, 200)
+        timeline.acceptSourceFrame(10, 100, 200)
+        val listener = CaptureRotationListener({ rotation }) { timeline.start(100, 200) }
+        rotation = 2
+        listener.onDisplayChanged(1)
+        assertEquals(1L, timeline.currentSession()?.sessionId)
+        listener.onDisplayChanged(0)
+        listener.onDisplayChanged(0)
+        assertEquals(2L, timeline.currentSession()?.sessionId)
+        assertNull(timeline.currentFrame())
+    }
+
+    @Test
     fun `only true source frames advance arrival time and sequence`() {
         var now = 1_000L
         val timeline = CaptureSessionTimeline(
