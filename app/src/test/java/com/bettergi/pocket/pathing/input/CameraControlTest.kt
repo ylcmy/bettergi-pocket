@@ -200,6 +200,20 @@ class CameraControlTest {
     }
 
     @Test
+    fun `failed pad or view release interrupts the route`() {
+        val client = object : TouchClient by idleClient() {
+            override fun dragBegin(x: Int, y: Int) = true
+            override fun dragStep(x: Int, y: Int, durationMs: Long) = true
+        }
+        val layout = PathingLayout(IntSize(1000, 1000), null,
+            viewArea = ViewAreaLayout(IntRect(250, 250, 500, 500)), cameraGain = 0.3)
+        val input = GameInput(layout, 1000, 1000, client)
+        assertTrue(input.rotateByDiff(-10f).succeeded)
+        org.junit.Assert.assertThrows(TouchReleaseException::class.java) { input.releaseView() }
+        org.junit.Assert.assertThrows(TouchReleaseException::class.java) { input.releasePad() }
+    }
+
+    @Test
     fun `camera corrections scale reference gain to native pixels`() {
         val layout = PathingLayout(
             referenceSize = IntSize(1000, 1000), miniMap = null,

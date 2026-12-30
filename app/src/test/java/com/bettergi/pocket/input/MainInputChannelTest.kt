@@ -157,6 +157,28 @@ class MainInputChannelTest {
     }
 
     @Test
+    fun `pathing caller timeout locks before a late accepted reply`() {
+        val gate = CountDownLatch(1)
+        val bridge = RecordingBridge().apply { dispatchGate = gate }
+        val channel = MainInputChannel(bridge, batchIds = { 27L })
+        try {
+            val session = channel.open(InputTask.PATHING)!!
+            val client = com.bettergi.pocket.pathing.input.AccessibilityTouchClient(session)
+            assertFalse(client.padHold(1, 2))
+            assertFalse(session.isActive())
+            waitUntil { "cleanup:27" in bridge.events }
+            assertTrue(bridge.locked)
+            gate.countDown()
+            assertNull(channel.open(InputTask.PATHING))
+            assertEquals(1, bridge.events.count { it == "unknown:27" })
+            assertEquals(1, bridge.events.count { it.startsWith("dispatch:") })
+        } finally {
+            gate.countDown()
+            channel.close()
+        }
+    }
+
+    @Test
     fun `unknown dispatch revokes and locks without retrying`() {
         val bridge = RecordingBridge().apply { nextDispatchReceipt = DispatchReceipt.UNKNOWN }
         val channel = MainInputChannel(bridge = bridge, batchIds = { 7L })

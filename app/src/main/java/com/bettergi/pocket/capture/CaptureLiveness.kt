@@ -22,6 +22,7 @@ enum class CaptureStopReason {
     STOPPED,
     EXTERNAL,
     RESIZED,
+    ROTATED,
     QUEUE_RECOVERED,
     RECONNECTED,
     FAILED,

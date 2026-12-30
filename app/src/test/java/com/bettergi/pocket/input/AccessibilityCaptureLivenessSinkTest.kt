@@ -8,6 +8,30 @@ import org.junit.Test
 
 class AccessibilityCaptureLivenessSinkTest {
     @Test
+    fun `failed visibility veto stops immediately and precedes later heartbeats`() {
+        val veto = CaptureLivenessEvent.Visibility(1L, false)
+        val frame = CaptureLivenessEvent.Frame(CaptureFrameMetadata(1L, 2L, 20L, 100, 200))
+        val delivered = mutableListOf<CaptureLivenessEvent>()
+        var losses = 0
+        var blocked = true
+        val sink = AccessibilityCaptureLivenessSink(
+            deliver = {
+                if (blocked && it == veto) CaptureLivenessDelivery.RETRYABLE_FAILURE
+                else CaptureLivenessDelivery.DELIVERED.also { _ -> delivered += it }
+            },
+            onBridgeLost = { losses++ },
+        )
+        sink.onEvent(veto)
+        assertEquals(1, losses)
+        sink.onEvent(frame)
+        assertEquals(emptyList<CaptureLivenessEvent>(), delivered)
+        blocked = false
+        sink.onEvent(frame)
+        assertEquals(listOf(veto, frame), delivered)
+        assertEquals(1, losses)
+    }
+
+    @Test
     fun `transient rpc failure does not suppress the next liveness frame`() {
         val attempted = ArrayList<CaptureLivenessEvent>()
         val results = ArrayDeque(

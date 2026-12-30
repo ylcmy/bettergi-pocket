@@ -159,6 +159,7 @@ class RoutesPage(c: Context, private val wide: Boolean, private val state: Route
         val check = preflight(); warning.visibility = if (check.ready) GONE else VISIBLE
         warningText.text = check.reason
         warningAction.text = when (check.action) {
+            PathingPreflight.Action.Accessibility -> "去连接"
             PathingPreflight.Action.InputRecovery -> "恢复输入"
             PathingPreflight.Action.UsageAccess -> "可选授权"
             else -> "去开启"

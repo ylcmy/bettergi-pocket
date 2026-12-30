@@ -16,22 +16,15 @@ internal class TouchSafetyState {
         val epoch: Long,
     )
 
-    private data class Record(
-        val manualRecoveryRequired: Boolean,
-        val reason: String?,
-        val releaseConfirmed: Boolean,
-        val epoch: Long,
-    )
-
     private data class Mutation(
-        val record: Record,
+        val record: Snapshot,
         val applied: Boolean,
         val changed: Boolean,
     )
 
     private interface Store {
-        fun load(): Record
-        fun update(transform: (Record) -> Mutation): Mutation
+        fun load(): Snapshot
+        fun update(transform: (Snapshot) -> Mutation): Mutation
     }
 
     private var store: Store? = null
@@ -58,7 +51,7 @@ internal class TouchSafetyState {
     fun snapshot(): Snapshot {
         val record = store?.load() ?: localRecord
         localRecord = record
-        return Snapshot(record.manualRecoveryRequired, record.reason, record.releaseConfirmed, record.epoch)
+        return record
     }
 
     @Synchronized
@@ -68,15 +61,18 @@ internal class TouchSafetyState {
         return record.epoch
     }
 
-    fun requireRecovery(epoch: Long, reason: String): Boolean {
+    fun requireRecovery(epoch: Long, reason: String): Boolean = lock(epoch, reason)
+
+    fun forceRecovery(reason: String): Boolean = lock(null, reason)
+
+    private fun lock(epoch: Long?, reason: String): Boolean {
         val result = updateRecord { current ->
-            if (epoch != current.epoch) {
+            if (epoch != null && epoch != current.epoch) {
                 Mutation(current, applied = false, changed = false)
             } else {
-                val nextReason = if (current.manualRecoveryRequired) current.reason else reason
                 val next = current.copy(
                     manualRecoveryRequired = true,
-                    reason = nextReason,
+                    reason = if (current.manualRecoveryRequired) current.reason else reason,
                     releaseConfirmed = false,
                 )
                 Mutation(next, applied = true, changed = next != current)
@@ -84,20 +80,6 @@ internal class TouchSafetyState {
         }
         if (result.changed) onChange?.invoke()
         return result.applied
-    }
-
-    fun forceRecovery(reason: String): Boolean {
-        val result = updateRecord { current ->
-            val nextReason = if (current.manualRecoveryRequired) current.reason else reason
-            val next = current.copy(
-                manualRecoveryRequired = true,
-                reason = nextReason,
-                releaseConfirmed = false,
-            )
-            Mutation(next, applied = true, changed = next != current)
-        }
-        if (result.changed) onChange?.invoke()
-        return true
     }
 
     fun recordRelease(epoch: Long, confirmed: Boolean) {
@@ -130,7 +112,7 @@ internal class TouchSafetyState {
         return result.record.epoch
     }
 
-    private fun updateRecord(transform: (Record) -> Mutation): Mutation = synchronized(this) {
+    private fun updateRecord(transform: (Snapshot) -> Mutation): Mutation = synchronized(this) {
         val activeStore = store
         val result = if (activeStore == null) {
             transform(localRecord).also { mutation ->
@@ -146,20 +128,20 @@ internal class TouchSafetyState {
     private class SharedPreferencesStore(
         private val preferences: SharedPreferences,
     ) : Store {
-        override fun load(): Record = Record(
+        override fun load(): Snapshot = Snapshot(
             manualRecoveryRequired = preferences.getBoolean(KEY_REQUIRED, false),
             reason = preferences.getString(KEY_REASON, null),
             releaseConfirmed = preferences.getBoolean(KEY_RELEASE_CONFIRMED, true),
             epoch = preferences.getLong(KEY_EPOCH, 0L),
         )
 
-        override fun update(transform: (Record) -> Mutation): Mutation = synchronized(PROCESS_LOCK) {
+        override fun update(transform: (Snapshot) -> Mutation): Mutation = synchronized(PROCESS_LOCK) {
             val result = transform(load())
             if (result.changed) save(result.record)
             result
         }
 
-        private fun save(record: Record) {
+        private fun save(record: Snapshot) {
             preferences.edit()
                 .putBoolean(KEY_REQUIRED, record.manualRecoveryRequired)
                 .also { editor ->
@@ -175,15 +157,15 @@ internal class TouchSafetyState {
         private val stateFile = file.absoluteFile
         private val lockFile = File(stateFile.parentFile, "${stateFile.name}.lock")
 
-        override fun load(): Record = withFileLock { readUnlocked() }
+        override fun load(): Snapshot = withFileLock { readUnlocked() }
 
-        override fun update(transform: (Record) -> Mutation): Mutation = withFileLock {
+        override fun update(transform: (Snapshot) -> Mutation): Mutation = withFileLock {
             val result = transform(readUnlocked())
             if (result.changed) writeUnlocked(result.record)
             result
         }
 
-        private fun readUnlocked(): Record {
+        private fun readUnlocked(): Snapshot {
             if (!stateFile.isFile) return DEFAULT_RECORD
             return try {
                 DataInputStream(FileInputStream(stateFile).buffered()).use { input ->
@@ -193,14 +175,14 @@ internal class TouchSafetyState {
                     val epoch = input.readLong()
                     val hasReason = input.readBoolean()
                     val reason = if (hasReason) input.readUTF() else null
-                    Record(required, reason, releaseConfirmed, epoch)
+                    Snapshot(required, reason, releaseConfirmed, epoch)
                 }
             } catch (_: Exception) {
                 corruptRecord()
             }
         }
 
-        private fun writeUnlocked(record: Record) {
+        private fun writeUnlocked(record: Snapshot) {
             stateFile.parentFile?.mkdirs()
             val temp = File(stateFile.parentFile, "${stateFile.name}.${System.nanoTime()}.tmp")
             try {
@@ -239,7 +221,7 @@ internal class TouchSafetyState {
             }
         }
 
-        private fun writeRecord(output: DataOutputStream, record: Record) {
+        private fun writeRecord(output: DataOutputStream, record: Snapshot) {
             output.writeInt(FORMAT_VERSION)
             output.writeBoolean(record.manualRecoveryRequired)
             output.writeBoolean(record.releaseConfirmed)
@@ -248,7 +230,7 @@ internal class TouchSafetyState {
             record.reason?.let(output::writeUTF)
         }
 
-        private fun corruptRecord(): Record = Record(
+        private fun corruptRecord(): Snapshot = Snapshot(
             manualRecoveryRequired = true,
             reason = "输入安全状态损坏，请确认触控正常后恢复",
             releaseConfirmed = false,
@@ -266,7 +248,7 @@ internal class TouchSafetyState {
         const val KEY_RELEASE_CONFIRMED = "release_confirmed"
         const val KEY_EPOCH = "recovery_epoch"
         val PROCESS_LOCK = Any()
-        val DEFAULT_RECORD = Record(
+        val DEFAULT_RECORD = Snapshot(
             manualRecoveryRequired = false,
             reason = null,
             releaseConfirmed = true,

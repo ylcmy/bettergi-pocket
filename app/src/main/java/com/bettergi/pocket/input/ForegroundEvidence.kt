@@ -167,11 +167,7 @@ class ForegroundEvidenceAuthority(
     private var capture: CaptureRecord? = null
     private var lastCaptureStartedAt = Long.MIN_VALUE
 
-    @Synchronized
-    fun connect(connectionId: String): ForegroundState {
-        transition = null
-        windowChangedAt = nowElapsedMs()
-        this.connectionId = connectionId
+    private fun resetEvidence() {
         windowAssessment = null
         lastWindowObservedAt = 0L
         lastAssessmentSignature = null
@@ -182,6 +178,14 @@ class ForegroundEvidenceAuthority(
         lastDisplaySize = null
         capture = null
         lastCaptureStartedAt = Long.MIN_VALUE
+    }
+
+    @Synchronized
+    fun connect(connectionId: String): ForegroundState {
+        transition = null
+        windowChangedAt = nowElapsedMs()
+        this.connectionId = connectionId
+        resetEvidence()
         return ForegroundState(
             status = ForegroundStatus.UNKNOWN,
             reasonCode = ForegroundReason.WAITING_WINDOW_EVIDENCE,
@@ -195,16 +199,7 @@ class ForegroundEvidenceAuthority(
     fun disconnect(connectionId: String): ForegroundState {
         if (this.connectionId == connectionId) {
             this.connectionId = null
-            windowAssessment = null
-            lastWindowObservedAt = 0L
-            lastAssessmentSignature = null
-            windowRevision = 0L
-            latestUsageRequestId = 0L
-            latestAcceptedUsageRequestId = 0L
-            usageRecord = null
-            lastDisplaySize = null
-            capture = null
-            lastCaptureStartedAt = Long.MIN_VALUE
+            resetEvidence()
         }
         return ForegroundState(
             status = ForegroundStatus.UNKNOWN,
@@ -543,68 +538,18 @@ class ForegroundEvidenceAuthority(
                 signature = "missing-bounds:$pkg:$displaySize",
             )
         }
-        if (pkg == null) {
-            if (!fullScreen) {
-                return WindowAssessment(
-                    kind = AssessmentKind.NEGATIVE,
-                    status = ForegroundStatus.UNKNOWN,
-                    reasonCode = ForegroundReason.SPLIT_OR_SMALL_WINDOW,
-                    reason = "疑似分屏或小窗",
-                    signature = "missing-package-not-full:$displaySize",
-                )
-            }
-            if (top.visible != true || top.active != true || top.focused != true) {
-                return WindowAssessment(
-                    kind = AssessmentKind.NEGATIVE,
-                    status = ForegroundStatus.UNKNOWN,
-                    reasonCode = ForegroundReason.VISIBILITY_UNAVAILABLE,
-                    reason = "缺少可用可见性证据",
-                    signature = "missing-package-visible:$displaySize",
-                )
-            }
-            return WindowAssessment(
-                kind = AssessmentKind.NEGATIVE,
-                status = ForegroundStatus.UNKNOWN,
-                reasonCode = ForegroundReason.PACKAGE_EVIDENCE_MISSING,
-                reason = "缺少应用包名证据",
-                signature = "missing-package:$displaySize",
-            )
-        }
-        if (GenshinPackages.isSupportedGamePackage(pkg)) {
-            if (!fullScreen) {
-                return WindowAssessment(
-                    kind = AssessmentKind.NEGATIVE,
-                    status = ForegroundStatus.UNKNOWN,
-                    reasonCode = ForegroundReason.SPLIT_OR_SMALL_WINDOW,
-                    reason = "疑似分屏或小窗",
-                    signature = "not-fullscreen:$pkg:${top.bounds}:$displaySize",
-                )
-            }
-            if (top.visible != true || top.active != true || top.focused != true) {
-                return WindowAssessment(
-                    kind = AssessmentKind.NEGATIVE,
-                    status = ForegroundStatus.UNKNOWN,
-                    reasonCode = ForegroundReason.VISIBILITY_UNAVAILABLE,
-                    reason = "缺少可用可见性证据",
-                    signature = "not-visible:$pkg:${top.visible}:${top.active}",
-                )
-            }
-            return WindowAssessment(
-                kind = AssessmentKind.GAME,
-                status = ForegroundStatus.FOREGROUND,
-                reasonCode = ForegroundReason.TRUSTED_GAME,
-                reason = "原神在前台",
-                packageName = pkg,
-                signature = "game:$pkg:$displaySize",
-            )
-        }
+        val game = pkg != null && GenshinPackages.isSupportedGamePackage(pkg)
         if (!fullScreen) {
             return WindowAssessment(
                 kind = AssessmentKind.NEGATIVE,
                 status = ForegroundStatus.UNKNOWN,
                 reasonCode = ForegroundReason.SPLIT_OR_SMALL_WINDOW,
                 reason = "疑似分屏或小窗",
-                signature = "other-not-full:$pkg:${top.bounds}:$displaySize",
+                signature = when {
+                    pkg == null -> "missing-package-not-full:$displaySize"
+                    game -> "not-fullscreen:$pkg:${top.bounds}:$displaySize"
+                    else -> "other-not-full:$pkg:${top.bounds}:$displaySize"
+                },
             )
         }
         if (top.visible != true || top.active != true || top.focused != true) {
@@ -613,7 +558,30 @@ class ForegroundEvidenceAuthority(
                 status = ForegroundStatus.UNKNOWN,
                 reasonCode = ForegroundReason.VISIBILITY_UNAVAILABLE,
                 reason = "缺少可用可见性证据",
-                signature = "other-not-visible:$pkg:${top.visible}:${top.active}",
+                signature = when {
+                    pkg == null -> "missing-package-visible:$displaySize"
+                    game -> "not-visible:$pkg:${top.visible}:${top.active}"
+                    else -> "other-not-visible:$pkg:${top.visible}:${top.active}"
+                },
+            )
+        }
+        if (pkg == null) {
+            return WindowAssessment(
+                kind = AssessmentKind.NEGATIVE,
+                status = ForegroundStatus.UNKNOWN,
+                reasonCode = ForegroundReason.PACKAGE_EVIDENCE_MISSING,
+                reason = "缺少应用包名证据",
+                signature = "missing-package:$displaySize",
+            )
+        }
+        if (game) {
+            return WindowAssessment(
+                kind = AssessmentKind.GAME,
+                status = ForegroundStatus.FOREGROUND,
+                reasonCode = ForegroundReason.TRUSTED_GAME,
+                reason = "原神在前台",
+                packageName = pkg,
+                signature = "game:$pkg:$displaySize",
             )
         }
         return WindowAssessment(

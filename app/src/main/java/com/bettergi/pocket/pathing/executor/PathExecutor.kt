@@ -220,32 +220,31 @@ class PathExecutor(
         party?.invalidate()
     }
 
+    private fun guardedTurn(waypoint: WaypointForTrack): Float? {
+        val guarded = nextGuardedFrame()
+        val miniMap = locator.extract(guarded.frame.bgr)
+        try {
+            if (guarded.yielded) previousPosition = null
+            val position = positionAndTime(guarded.frame, miniMap, waypoint).point
+            if (guarded.yielded && position.isDefault) {
+                throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
+            }
+            if (miniMap == null) return null
+            val target = Navigation.getTargetOrientation(waypoint.imageX, waypoint.imageY, position)
+            return rotate.rotateToApproach(target, miniMap)
+        } finally {
+            miniMap?.release()
+            guarded.frame.bgr.release()
+        }
+    }
+
     private fun faceTo(waypoint: WaypointForTrack) {
         log("朝向点 ${format(waypoint.gameX)}, ${format(waypoint.gameY)}")
         var attempts = 0
         try {
             while (!runtime.cancelled && attempts <= 160) {
-                val guarded = nextGuardedFrame()
-                val miniMap = locator.extract(guarded.frame.bgr)
-                var diff = 0f
-                var missing = false
-                try {
-                    if (guarded.yielded) previousPosition = null
-                    val position = positionAndTime(guarded.frame, miniMap, waypoint).point
-                    if (guarded.yielded && position.isDefault) {
-                        throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
-                    }
-                    if (miniMap == null) {
-                        missing = true
-                    } else {
-                        val target = Navigation.getTargetOrientation(waypoint.imageX, waypoint.imageY, position)
-                        diff = rotate.rotateToApproach(target, miniMap)
-                    }
-                } finally {
-                    miniMap?.release()
-                    guarded.frame.bgr.release()
-                }
-                if (missing || abs(diff) < 2f) {
+                val diff = guardedTurn(waypoint)
+                if (diff == null || abs(diff) < 2f) {
                     runtime.delay(500)
                     return
                 }
@@ -345,10 +344,7 @@ class PathExecutor(
                     throw RetryException("路径点执行超时，放弃整条路径")
                 }
                 if (!input.holdForward().succeeded) throw HandledException("摇杆手势派发失败，停止当前任务")
-                if (extraMs > 0) {
-                    input.holdForward()
-                    extraMs += 1000
-                }
+                if (extraMs > 0) extraMs += 1000
                 if (distance > 500) {
                     farCount++
                     if (farCount > 50) {
@@ -403,7 +399,6 @@ class PathExecutor(
                             }
                             aligned = true
                             alignmentFrames = 0
-                            input.holdForward()
                             log("卡死脱离结束，重试当前目标点")
                             continue
                         }
@@ -417,7 +412,7 @@ class PathExecutor(
                     }
                     if (guardian?.performed == true) {
                         // 战技会暂停移动并改变朝向，下一帧重新定位、转向。
-                        input.holdForward()
+                        aligned = false
                         continue
                     }
                 }
@@ -823,27 +818,8 @@ class PathExecutor(
         var attempts = 0
         try {
             while (!runtime.cancelled && attempts < 160) {
-                val guarded = nextGuardedFrame()
-                val miniMap = locator.extract(guarded.frame.bgr)
-                var diff = 0f
-                var missing = false
-                try {
-                    if (guarded.yielded) previousPosition = null
-                    val position = positionAndTime(guarded.frame, miniMap, waypoint).point
-                    if (guarded.yielded && position.isDefault) {
-                        throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
-                    }
-                    if (miniMap == null) {
-                        missing = true
-                    } else {
-                        val target = Navigation.getTargetOrientation(waypoint.imageX, waypoint.imageY, position)
-                        diff = rotate.rotateToApproach(target, miniMap)
-                    }
-                } finally {
-                    miniMap?.release()
-                    guarded.frame.bgr.release()
-                }
-                if (missing) return false
+                val diff = guardedTurn(waypoint)
+                if (diff == null) return false
                 if (abs(diff) < maxDiff) return true
                 attempts++
                 runtime.delay(CameraControl.SWIPE_MS + 50)

@@ -32,6 +32,11 @@ import com.bettergi.pocket.pathing.vision.UnavailablePathingVision
 import com.bettergi.pocket.recognition.IntRect
 import com.bettergi.pocket.recognition.IntSize
 import java.io.File
+import com.bettergi.pocket.pathing.party.PartyAvatar
+import com.bettergi.pocket.pathing.party.PartyRecognizer
+import com.bettergi.pocket.pathing.party.PartySnapshot
+import com.bettergi.pocket.pathing.party.PathingParty
+import com.bettergi.pocket.pathing.party.VisibleAvatar
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -182,6 +187,25 @@ class PathExecutorRouteYieldTest {
         assertTrue(harness.events.contains("revoke"))
         assertFalse(harness.events.contains("reopen"))
         assertFalse(harness.events.any { it.startsWith("tap:") || it.startsWith("pad") })
+    }
+
+    @Test
+    fun `guardian skill cannot resume movement into a protected page`() {
+        val h = Harness(List(7) { FrameState() } + FrameState(bigMap = true), guardian = true)
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertTrue(h.events.toString(), "tap:80:80" in h.events)
+        assertEquals(h.events.toString(), 1, h.events.count { it == "padHold" })
+    }
+
+    @Test
+    fun `unknown mid dialogue stops before the next option`() {
+        val h = Harness(listOf(
+            FrameState(dialogue = true, mainUi = false),
+            FrameState(mainUi = false),
+            FrameState(dialogue = true, option = 7 to 8, mainUi = false),
+        ))
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertFalse(h.events.any { it.startsWith("tap:") || it.startsWith("pad") })
     }
 
     @Test
@@ -415,6 +439,7 @@ class PathExecutorRouteYieldTest {
         review: Boolean = false,
         eventOnly: Boolean = false,
         mode: MoveMode = MoveMode.Walk,
+        guardian: Boolean = false,
     ) {
         val events = ArrayList<String>()
         private val frames = ScriptedFrames(states) {
@@ -463,7 +488,17 @@ class PathExecutorRouteYieldTest {
             misidentification = Misidentification(),
         )
         val route = PathingRoute("yield", "Teyvat", null, null, listOf(waypoint))
+        private var firstSnapshot = true
         val executor = PathExecutor(
+            party = if (!guardian) null else PathingParty(runtime, input, PartyRecognizer {
+                val names = if (firstSnapshot) listOf("七七", "乙", "丙") else listOf("甲", "乙", "丙")
+                firstSnapshot = false
+                PartySnapshot(names.mapIndexed { index, name ->
+                    VisibleAvatar(PartyAvatar(name, name, "Cryo", false, true, 10.0, 0.0),
+                        IntRect(10, index * 20, 10, 10), 1f)
+                })
+            }, PathingSettings(mainAvatars = emptyList(), guardianShortAvatars = listOf("七七")),
+                vision, {}, { nowNs / 1_000_000L }),
             runtime = runtime,
             input = input,
             locator = MiniMapLocator(MiniMapLayout(IntSize(100, 100), IntRect(50, 100, 100, 100))),

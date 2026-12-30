@@ -1,5 +1,6 @@
 package com.bettergi.pocket.pathing.party
 
+import android.app.UiAutomation
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
@@ -26,7 +27,8 @@ class OverlayStatusInstrumentedTest {
     @Test fun showsProgressAndStopsFromStatusBar() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val c = instrumentation.targetContext
-        instrumentation.uiAutomation.executeShellCommand("appops set ${c.packageName} SYSTEM_ALERT_WINDOW allow").use {
+        val automation = instrumentation.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
+        automation.executeShellCommand("appops set ${c.packageName} SYSTEM_ALERT_WINDOW allow").use {
             java.io.FileInputStream(it.fileDescriptor).use { stream -> stream.readBytes() }
         }
         val prefs = c.getSharedPreferences("overlay_window", Context.MODE_PRIVATE)
@@ -37,7 +39,7 @@ class OverlayStatusInstrumentedTest {
         fun root(): View = field("rootView") as View
         fun snapshot(name: String) {
             SystemClock.sleep(150)
-            val bitmap = instrumentation.uiAutomation.takeScreenshot()
+            val bitmap = automation.takeScreenshot()
             File(c.getExternalFilesDir(null), name).outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
             bitmap.recycle()
         }
@@ -108,12 +110,14 @@ class OverlayStatusInstrumentedTest {
     fun showsRecoveryReasonAndRechecksAfterExplicitRecovery() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val c = instrumentation.targetContext
-        instrumentation.uiAutomation.executeShellCommand("appops set ${c.packageName} SYSTEM_ALERT_WINDOW allow").use {
+        val automation = instrumentation.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
+        automation.executeShellCommand("appops set ${c.packageName} SYSTEM_ALERT_WINDOW allow").use {
             java.io.FileInputStream(it.fileDescriptor).use { stream -> stream.readBytes() }
         }
         val prefs = c.getSharedPreferences("overlay_window", Context.MODE_PRIVATE)
         val backup = prefs.all.toMap()
         var recoveryRequired = true
+        var reconnected = false
         var health = AccessibilityServiceHealth.State.DISCONNECTED
         var recoverCalls = 0
         var recheckCalls = 0
@@ -128,7 +132,7 @@ class OverlayStatusInstrumentedTest {
                     c,
                     TriggerSettingsRepository(c),
                     inputRecoveryState = {
-                        InputRecoveryState(recoveryRequired, "等待抬手超时")
+                        InputRecoveryState(recoveryRequired, "等待抬手超时", reconnected)
                     },
                     accessibilityHealth = { health },
                     recoverInput = {
@@ -162,6 +166,13 @@ class OverlayStatusInstrumentedTest {
                 assertEquals("去连接", action.text.toString())
                 assertEquals("需人工恢复", root().findViewById<TextView>(R.id.overlay_status_text).text.toString())
                 health = AccessibilityServiceHealth.State.CONNECTED
+                controller!!.setPathingStatus("")
+            }
+            instrumentation.waitForIdleSync()
+            instrumentation.runOnMainSync {
+                val action = root().findViewById<TextView>(R.id.overlay_warning_action)
+                assertEquals("去连接", action.text.toString())
+                reconnected = true
                 controller!!.setPathingStatus("")
             }
             instrumentation.waitForIdleSync()

@@ -1,13 +1,8 @@
 package com.bettergi.pocket.pathing.input
 
-import com.bettergi.pocket.input.DispatchReceipt
-import com.bettergi.pocket.input.InputBatch
-import com.bettergi.pocket.input.InputBridge
-import com.bettergi.pocket.input.InputGesture
-import com.bettergi.pocket.input.InputPermit
+import com.bettergi.pocket.input.RecordingInputBridge
 import com.bettergi.pocket.input.InputTask
 import com.bettergi.pocket.input.MainInputChannel
-import com.bettergi.pocket.input.PermitGrant
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
@@ -19,27 +14,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PassthroughTouchClientTest {
-    private class RecordingBridge : InputBridge {
-        val events = CopyOnWriteArrayList<String>()
-        override fun openPermit(task: InputTask, batchId: Long): PermitGrant {
-            events += "open:$batchId"
-            return PermitGrant(InputPermit("conn", batchId, task))
-        }
-        override fun revokePermit(permit: InputPermit): Boolean {
-            events += "revoke:${permit.batchId}"
-            return true
-        }
-        override fun releaseBatch(scope: InputBatch, timeoutMs: Long): Boolean {
-            events += "cleanup:${scope.batchId}"
-            return true
-        }
-        override fun reportUnknown(permit: InputPermit, reason: String): Boolean = true
-        override fun dispatch(permit: InputPermit, gesture: InputGesture): DispatchReceipt {
-            events += "dispatch:${gesture.kind}"
-            return DispatchReceipt.ACCEPTED
-        }
-    }
-
     private class FakeOverlay : PassthroughOverlay {
         val events = CopyOnWriteArrayList<String>()
         override fun prepareArea(x1: Int, y1: Int, x2: Int, y2: Int): Boolean {
@@ -70,7 +44,7 @@ class PassthroughTouchClientTest {
 
     @Test
     fun `review cannot wait a second timeout for queued overlay cleanup`() {
-        val channel = MainInputChannel(RecordingBridge())
+        val channel = MainInputChannel(RecordingInputBridge())
         val main = QueuedMain()
         try {
             val session = channel.open(InputTask.PATHING)!!
@@ -87,7 +61,7 @@ class PassthroughTouchClientTest {
 
     @Test
     fun `stop while waiting for passthrough update prevents tap and restores once`() {
-        val bridge = RecordingBridge()
+        val bridge = RecordingInputBridge()
         val channel = MainInputChannel(bridge = bridge, batchIds = { 20L })
         val overlay = FakeOverlay()
         val main = QueuedMain()
@@ -122,7 +96,7 @@ class PassthroughTouchClientTest {
 
     @Test
     fun `held passthrough is restored only after original batch cleanup confirms`() {
-        val bridge = RecordingBridge()
+        val bridge = RecordingInputBridge()
         val channel = MainInputChannel(bridge = bridge, batchIds = { 21L })
         val overlay = FakeOverlay()
         val main = QueuedMain()
@@ -156,7 +130,7 @@ class PassthroughTouchClientTest {
 
     @Test
     fun `pathing touch client requires active permit for gestures but not cleanup`() {
-        val bridge = RecordingBridge()
+        val bridge = RecordingInputBridge()
         val channel = MainInputChannel(bridge = bridge, batchIds = { 22L })
         try {
             val session = channel.open(InputTask.PATHING)!!

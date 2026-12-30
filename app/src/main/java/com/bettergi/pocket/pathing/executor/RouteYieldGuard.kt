@@ -119,6 +119,9 @@ internal class RouteYieldGuard(
             val observation = observe(frame.bgr)
             if (observation.scene == RouteScene.Protection) return frame
             try {
+                if (observation.scene == RouteScene.Unknown) {
+                    throw RouteAbortException("剧情处理期间页面无法确认，地图追踪已终止。")
+                }
                 if (observation.scene == RouteScene.Dialogue) {
                     missed = 0
                     val option = vision.lastDialogueOption(frame.bgr)

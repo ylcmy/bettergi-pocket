@@ -91,28 +91,13 @@ class CaptureLivenessInstrumentedTest {
     fun stalledFramesReleaseHoldAndNextTrueFrameAllowsAFreshPermit() {
         connectAccessibility()
         val session = startSession()
-        var permit: InputPermit? = null
         var recoveredPermit: InputPermit? = null
         try {
-            ActivityScenario.launch(GestureProbeActivity::class.java).use { scenario ->
-                SystemClock.sleep(300)
-                scenario.onActivity { assertTrue(it.enableProbe("com.miHoYo.Yuanshen", false)) }
-                sendFrame(session, 1L)
-                permit = InputAccessibilityService.openPermit(
-                    InputTask.DEBUG,
-                    nextBatch.incrementAndGet(),
-                ).permit
-                assertNotNull(permit)
-                assertEquals(
-                    DispatchReceipt.ACCEPTED,
-                    InputAccessibilityService.padHold(permit!!, 200, 500),
-                )
-                waitForPointer(scenario, present = true)
-
+            withHeldProbe(session) { scenario, held ->
                 waitForPointer(scenario, present = false, timeoutMs = 1_800L)
                 assertEquals(
                     DispatchReceipt.NOT_ACCEPTED,
-                    InputAccessibilityService.padHold(permit!!, 210, 500),
+                    InputAccessibilityService.padHold(held, 210, 500),
                 )
                 scenario.onActivity {
                     assertTrue(it.errors.joinToString(), it.errors.isEmpty())
@@ -138,10 +123,6 @@ class CaptureLivenessInstrumentedTest {
                 waitForPointer(scenario, present = false)
             }
         } finally {
-            permit?.let {
-                InputAccessibilityService.releaseBatchAndWait(it.batch, 3000L)
-                InputAccessibilityService.revokePermit(it)
-            }
             recoveredPermit?.let {
                 InputAccessibilityService.releaseBatchAndWait(it.batch, 3000L)
                 InputAccessibilityService.revokePermit(it)
@@ -154,22 +135,8 @@ class CaptureLivenessInstrumentedTest {
     fun continuousFramesKeepHoldAliveWithoutRouteReadsAndStopReleasesImmediately() {
         connectAccessibility()
         val session = startSession()
-        var permit: InputPermit? = null
         try {
-            ActivityScenario.launch(GestureProbeActivity::class.java).use { scenario ->
-                SystemClock.sleep(300)
-                scenario.onActivity { assertTrue(it.enableProbe("com.miHoYo.Yuanshen", false)) }
-                sendFrame(session, 1L)
-                permit = InputAccessibilityService.openPermit(
-                    InputTask.DEBUG,
-                    nextBatch.incrementAndGet(),
-                ).permit!!
-                assertEquals(
-                    DispatchReceipt.ACCEPTED,
-                    InputAccessibilityService.padHold(permit!!, 200, 500),
-                )
-                waitForPointer(scenario, present = true)
-
+            withHeldProbe(session) { scenario, held ->
                 repeat(8) { index ->
                     SystemClock.sleep(100)
                     sendFrame(session, index + 2L)
@@ -188,15 +155,33 @@ class CaptureLivenessInstrumentedTest {
                 )
                 assertEquals(
                     DispatchReceipt.NOT_ACCEPTED,
-                    InputAccessibilityService.padHold(permit!!, 210, 500),
+                    InputAccessibilityService.padHold(held, 210, 500),
                 )
             }
         } finally {
-            permit?.let {
-                InputAccessibilityService.releaseBatchAndWait(it.batch, 3000L)
-                InputAccessibilityService.revokePermit(it)
-            }
             stopSession(session)
+        }
+    }
+
+    private fun withHeldProbe(
+        session: CaptureSessionInfo,
+        check: (ActivityScenario<GestureProbeActivity>, InputPermit) -> Unit,
+    ) {
+        ActivityScenario.launch(GestureProbeActivity::class.java).use { scenario ->
+            SystemClock.sleep(300)
+            scenario.onActivity { assertTrue(it.enableProbe("com.miHoYo.Yuanshen", false)) }
+            sendFrame(session, 1L)
+            val permit = requireNotNull(InputAccessibilityService.openPermit(
+                InputTask.DEBUG, nextBatch.incrementAndGet(),
+            ).permit)
+            try {
+                assertEquals(DispatchReceipt.ACCEPTED, InputAccessibilityService.padHold(permit, 200, 500))
+                waitForPointer(scenario, present = true)
+                check(scenario, permit)
+            } finally {
+                InputAccessibilityService.releaseBatchAndWait(permit.batch, 3000L)
+                InputAccessibilityService.revokePermit(permit)
+            }
         }
     }
 

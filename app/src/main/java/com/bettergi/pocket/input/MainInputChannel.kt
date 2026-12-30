@@ -121,6 +121,11 @@ class InputSession internal constructor(
         return channel.dispatch(this, gesture, envelope)
     }
 
+    internal fun dispatchUnknown() {
+        deactivate()
+        channel.dispatchUnknown(this)
+    }
+
     fun cleanup(timeoutMs: Long = DEFAULT_CLEANUP_TIMEOUT_MS): CompletableFuture<Boolean> {
         return channel.cleanup(this, timeoutMs)
     }
@@ -205,6 +210,7 @@ class MainInputChannel(
         var cleanupStarted = false
         var cleanupDone = !cleanupRequested
         var cleanupResult = true
+        var reportStarted = false
         var reportInFlight = false
     }
 
@@ -397,16 +403,7 @@ class MainInputChannel(
                     (request.review != null && permit.connectionId != request.review.previous.connectionId) ||
                     (request.boundPackage != null && permit.packageName != request.boundPackage)
                 if (invalid) {
-                    if (permit != null) {
-                        submitRpc(
-                            action = { bridge.revokePermit(permit) },
-                            onFailure = { false },
-                        ) {
-                            finishOpen(request, null)
-                        }
-                    } else {
-                        finishOpen(request, null)
-                    }
+                    if (permit == null) finishOpen(request, null) else revokeUnexposed(request, permit)
                     return@submitRpc
                 }
                 val session = InputSession(permit, this)
@@ -423,16 +420,18 @@ class MainInputChannel(
                 if (exposed) {
                     pumpLifecycle()
                 } else {
-                    submitRpc(
-                        action = { bridge.revokePermit(permit) },
-                        onFailure = { false },
-                    ) {
-                        finishOpen(request, null)
-                    }
+                    revokeUnexposed(request, permit)
                 }
             }
             return
         }
+    }
+
+    private fun revokeUnexposed(request: OpenRequest, permit: InputPermit) {
+        submitRpc(
+            action = { bridge.revokePermit(permit) },
+            onFailure = { false },
+        ) { finishOpen(request, null) }
     }
 
     private fun finishOpen(request: OpenRequest, session: InputSession?) {
@@ -459,6 +458,7 @@ class MainInputChannel(
         val state = Closing(session, cleanup, result)
         closing = state
         if (unknownReason != null) {
+            state.reportStarted = true
             state.reportInFlight = true
             submitRpc(
                 action = { bridge.reportUnknown(session.permit, unknownReason) },
@@ -520,34 +520,41 @@ class MainInputChannel(
                 onFailure = { DispatchReceipt.UNKNOWN },
             ) { receipt ->
                 inFlight = null
-                handleDispatchFinished(request, receipt)
+                handleDispatchFinished(request.session, receipt)
                 request.result.complete(receipt)
             }
             return
         }
     }
 
+    internal fun dispatchUnknown(session: InputSession) {
+        control.execute { handleDispatchFinished(session, DispatchReceipt.UNKNOWN) }
+    }
+
     private fun handleDispatchFinished(
-        request: DispatchRequest,
+        session: InputSession,
         receipt: DispatchReceipt,
     ) {
         val state = closing
         if (receipt == DispatchReceipt.UNKNOWN) {
-            request.session.deactivate()
-            if (state?.session === request.session) {
-                if (!state.reportInFlight) {
+            session.deactivate()
+            if (state?.session === session) {
+                if (!state.reportStarted) {
+                    state.reportStarted = true
                     state.reportInFlight = true
                     submitRpc(
-                        action = { bridge.reportUnknown(request.session.permit, "派发结果未知") },
+                        action = { bridge.reportUnknown(session.permit, "派发结果未知") },
                         onFailure = { false },
                     ) {
                         state.reportInFlight = false
                         finishClosingIfReady(state)
                     }
+                } else {
+                    finishClosingIfReady(state)
                 }
-            } else if (active === request.session) {
+            } else if (active === session) {
                 startClosing(
-                    request.session,
+                    session,
                     cleanup = true,
                     result = CompletableFuture(),
                     unknownReason = "派发结果未知",
@@ -555,15 +562,15 @@ class MainInputChannel(
             }
             return
         }
-        if (state?.session === request.session) {
+        if (state?.session === session) {
             finishClosingIfReady(state)
             return
         }
         if (receipt == DispatchReceipt.NOT_ACCEPTED) {
-            request.session.deactivate()
-            if (active === request.session && closing == null) {
+            session.deactivate()
+            if (active === session && closing == null) {
                 startClosing(
-                    request.session,
+                    session,
                     cleanup = true,
                     result = CompletableFuture(),
                 )
