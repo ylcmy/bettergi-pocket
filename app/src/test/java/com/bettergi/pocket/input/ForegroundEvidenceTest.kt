@@ -468,6 +468,30 @@ class ForegroundEvidenceTest {
     }
 
     @Test
+    fun `second obstruction between ground fixes stops review even if both polls see the game`() {
+        val route = startRoute()
+        transitionTo("com.android.systemui")
+        assertNull(permits.activePermit())
+        now += 50
+        transitionTo("com.android.systemui")
+        assertEquals(listOf(1000L), stops)
+
+        transitionTo(OFFICIAL)
+        now += 50
+        frame(2)
+        assertEquals(ForegroundStatus.FOREGROUND, authority.snapshot().status)
+        transitionTo("com.android.systemui")
+        transitionTo(OFFICIAL)
+        now += 50
+        frame(3)
+        assertNull(authority.businessInputBlockReason(OFFICIAL))
+
+        assertEquals(listOf(1000L, -1L), stops)
+        assertNull(guard.reopen(PermitReview(route, 2000L), 2).permit)
+        assertNull(permits.activePermit())
+    }
+
+    @Test
     fun `brief background between reads after unknown revocation still sends a hard stop`() {
         val route = startRoute()
         transitionTo("com.android.systemui")
@@ -497,10 +521,12 @@ class ForegroundEvidenceTest {
     }
 
     @Test
-    fun `same route can renew once before both deadlines`() {
+    fun `continuous unknown notifications still allow one renewal before both deadlines`() {
         val route = startRoute()
         transitionTo("com.android.systemui")
         now += 200
+        transitionTo("com.android.systemui")
+        assertEquals(listOf(1000L), stops)
         transitionTo(OFFICIAL)
         frame(2)
         val review = PermitReview(route, now + 800)

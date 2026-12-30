@@ -88,6 +88,7 @@ internal class ForegroundPermitGuard(
 ) {
     // 主进程可能在两次读取之间错过切出，保留原批次的复核资格直到失效或被消费。
     private var pending: PermitReview? = null
+    private var foregroundRestored = false
 
     inline fun <T> refresh(update: () -> T): T {
         // A late refresh must not hide an expired frame or window before revocation.
@@ -119,10 +120,13 @@ internal class ForegroundPermitGuard(
                 return
             }
             if (state.status == ForegroundStatus.BACKGROUND ||
+                (state.status == ForegroundStatus.UNKNOWN && foregroundRestored) ||
                 state.reasonCode == ForegroundReason.LOCK_SCREEN ||
                 (state.status == ForegroundStatus.FOREGROUND && state.packageName != review.previous.packageName)) {
                 pending = null
                 onRevoked(state.reason, -1L)
+            } else if (state.status == ForegroundStatus.FOREGROUND) {
+                foregroundRestored = true
             }
             return
         }
@@ -133,6 +137,7 @@ internal class ForegroundPermitGuard(
         val unknown = state.status == ForegroundStatus.UNKNOWN &&
             state.reasonCode != ForegroundReason.LOCK_SCREEN && state.reasonCode != ForegroundReason.NOT_CONNECTED
         if (unknown && active.task == InputTask.PATHING) {
+            foregroundRestored = false
             pending = PermitReview(active, state.observedAtElapsedMs + REVIEW_WINDOW_MS)
         }
         onRevoked(reason, if (unknown) state.observedAtElapsedMs else -1L)
