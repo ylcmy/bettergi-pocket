@@ -1,6 +1,5 @@
 package com.bettergi.pocket.input
 
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
@@ -8,27 +7,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AccessibilityAutomationControllerTest {
-    private class RecordingBridge : InputBridge {
-        val events = CopyOnWriteArrayList<String>()
-        override fun openPermit(task: InputTask, batchId: Long): PermitGrant {
-            events += "open:$batchId"
-            return PermitGrant(InputPermit("conn", batchId, task))
-        }
-        override fun revokePermit(permit: InputPermit): Boolean {
-            events += "revoke:${permit.batchId}"
-            return true
-        }
-        override fun releaseBatch(scope: InputBatch, timeoutMs: Long): Boolean {
-            events += "cleanup:${scope.batchId}"
-            return true
-        }
-        override fun reportUnknown(permit: InputPermit, reason: String): Boolean = true
-        override fun dispatch(permit: InputPermit, gesture: InputGesture): DispatchReceipt {
-            events += "dispatch:${permit.batchId}:${gesture.kind}"
-            return DispatchReceipt.ACCEPTED
-        }
-    }
-
     private class QueuedMain {
         val tasks = LinkedBlockingQueue<Pair<Long, () -> Unit>>()
         fun schedule(delayMs: Long, task: () -> Unit): Boolean {
@@ -41,7 +19,7 @@ class AccessibilityAutomationControllerTest {
 
     @Test
     fun `stop while main thread task is backlogged prevents late click`() {
-        val bridge = RecordingBridge()
+        val bridge = RecordingInputBridge()
         val channel = MainInputChannel(bridge = bridge, batchIds = { 10L })
         val main = QueuedMain()
         var prepared = 0
@@ -68,7 +46,7 @@ class AccessibilityAutomationControllerTest {
 
     @Test
     fun `stop during passthrough preparation restores armed window and never dispatches`() {
-        val bridge = RecordingBridge()
+        val bridge = RecordingInputBridge()
         val channel = MainInputChannel(bridge = bridge, batchIds = { 11L })
         val main = QueuedMain()
         var restored = 0
@@ -96,7 +74,7 @@ class AccessibilityAutomationControllerTest {
 
     @Test
     fun `accepted click keeps passthrough until duration and restores exactly once`() {
-        val bridge = RecordingBridge()
+        val bridge = RecordingInputBridge()
         val channel = MainInputChannel(bridge = bridge, batchIds = { 12L })
         val main = QueuedMain()
         var restored = 0
@@ -125,7 +103,7 @@ class AccessibilityAutomationControllerTest {
 
     @Test
     fun `guard is rechecked after passthrough preparation and rejects late scene changes`() {
-        val bridge = RecordingBridge()
+        val bridge = RecordingInputBridge()
         val channel = MainInputChannel(bridge = bridge, batchIds = { 13L })
         val main = QueuedMain()
         var allowed = true
