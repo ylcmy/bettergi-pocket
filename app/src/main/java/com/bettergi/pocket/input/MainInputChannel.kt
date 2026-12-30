@@ -72,6 +72,9 @@ interface InputBridge {
     fun openPermit(task: InputTask, batchId: Long, boundPackage: String?): PermitGrant =
         openPermit(task, batchId)
 
+    fun reopenPermit(review: PermitReview, batchId: Long): PermitGrant =
+        PermitGrant(reason = "不支持前台复核")
+
     fun revokePermit(permit: InputPermit): Boolean
 
     fun releaseBatch(scope: InputBatch, timeoutMs: Long): Boolean
@@ -135,9 +138,9 @@ class InputSession internal constructor(
         return channel.close(this, cleanup = true)
     }
 
-    fun cancelAndWait(timeoutMs: Long = DEFAULT_CLEANUP_TIMEOUT_MS): Boolean {
+    fun cancelAndWait(timeoutMs: Long = DEFAULT_CLEANUP_TIMEOUT_MS + RESULT_GRACE_MS): Boolean {
         return try {
-            cancel().get(timeoutMs + RESULT_GRACE_MS, TimeUnit.MILLISECONDS)
+            cancel().get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {
             false
         }
@@ -154,6 +157,7 @@ class MainInputChannel(
     private val batchIds: () -> Long = defaultBatchIds(),
     controlExecutor: Executor? = null,
     rpcExecutor: Executor? = null,
+    private val nowElapsedMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
 ) {
     private val ownsControl = controlExecutor == null
     private val ownsRpc = rpcExecutor == null
@@ -180,6 +184,7 @@ class MainInputChannel(
         val task: InputTask,
         val boundPackage: String?,
         val result: CompletableFuture<InputSession?>,
+        val review: PermitReview? = null,
         val cancelled: AtomicBoolean = AtomicBoolean(false),
     )
 
@@ -203,6 +208,17 @@ class MainInputChannel(
         var reportInFlight = false
     }
 
+    internal fun reopen(review: PermitReview): InputSession? {
+        val request = OpenRequest(InputTask.PATHING, review.previous.packageName, CompletableFuture(), review)
+        val session = awaitOpen(request) ?: return null
+        if (!request.expired()) return session
+        session.cancel()
+        return null
+    }
+
+    private fun OpenRequest.expired(): Boolean =
+        cancelled.get() || (review != null && nowElapsedMs() >= review.deadlineElapsedMs)
+
     fun open(
         task: InputTask,
         timeoutMs: Long = OPEN_TIMEOUT_MS,
@@ -212,12 +228,14 @@ class MainInputChannel(
         task: InputTask,
         boundPackage: String?,
         timeoutMs: Long = OPEN_TIMEOUT_MS,
-    ): InputSession? {
-        if (closed) return null
-        val request = OpenRequest(task, boundPackage, CompletableFuture())
+    ): InputSession? = awaitOpen(OpenRequest(task, boundPackage, CompletableFuture()), timeoutMs)
+
+    private fun awaitOpen(request: OpenRequest, timeoutMs: Long = OPEN_TIMEOUT_MS): InputSession? {
+        if (closed || request.expired()) return null
         control.execute { submitOpen(request) }
         return try {
-            request.result.get(timeoutMs, TimeUnit.MILLISECONDS)
+            val wait = request.review?.let { it.deadlineElapsedMs - nowElapsedMs() } ?: timeoutMs
+            request.result.get(wait, TimeUnit.MILLISECONDS)
         } catch (_: TimeoutException) {
             synchronized(request) {
                 if (request.result.isDone) request.result.getNow(null) else {
@@ -327,7 +345,7 @@ class MainInputChannel(
     }
 
     private fun submitOpen(request: OpenRequest) {
-        if (closed || request.cancelled.get()) {
+        if (closed || request.expired() || (request.review != null && active != null)) {
             request.result.complete(null)
             return
         }
@@ -352,7 +370,7 @@ class MainInputChannel(
         if (closed || opening || closing != null || active != null) return
         while (lifecycle.isNotEmpty()) {
             val request = lifecycle.removeFirst()
-            if (request.cancelled.get()) {
+            if (request.expired()) {
                 request.result.complete(null)
                 continue
             }
@@ -360,7 +378,11 @@ class MainInputChannel(
             val batchId = batchIds()
             submitRpc(
                 action = {
-                    if (request.boundPackage == null) {
+                    if (request.expired()) {
+                        PermitGrant(reason = "许可申请已取消")
+                    } else if (request.review != null) {
+                        bridge.reopenPermit(request.review, batchId)
+                    } else if (request.boundPackage == null) {
                         bridge.openPermit(request.task, batchId)
                     } else {
                         bridge.openPermit(request.task, batchId, request.boundPackage)
@@ -369,9 +391,10 @@ class MainInputChannel(
                 onFailure = { PermitGrant(reason = "桥接不可用") },
             ) { grant ->
                 val permit = grant.permit
-                val invalid = request.cancelled.get() ||
+                val invalid = request.expired() ||
                     permit == null ||
                     permit.task != request.task ||
+                    (request.review != null && permit.connectionId != request.review.previous.connectionId) ||
                     (request.boundPackage != null && permit.packageName != request.boundPackage)
                 if (invalid) {
                     if (permit != null) {
@@ -388,7 +411,7 @@ class MainInputChannel(
                 }
                 val session = InputSession(permit, this)
                 val exposed = synchronized(request) {
-                    if (request.cancelled.get()) {
+                    if (request.expired()) {
                         false
                     } else {
                         active = session

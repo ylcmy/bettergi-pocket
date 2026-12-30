@@ -228,15 +228,17 @@ class PassthroughTouchClient internal constructor(
     }
 
     override fun revokePermitAndRelease(timeoutMs: Long): Boolean {
+        val start = System.nanoTime()
         val ok = delegate.revokePermitAndRelease(timeoutMs)
-        val restored = onMain(true) {
+        val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+        val restored = onMain(false, (timeoutMs - elapsed).coerceAtLeast(0L)) {
             restoreHolds()
             true
         }
         return ok && restored
     }
 
-    override fun reopenPermit(): Boolean = delegate.reopenPermit()
+    override fun reopenPermit(deadlineElapsedMs: Long?): Boolean = delegate.reopenPermit(deadlineElapsedMs)
 
     private fun restoreHolds() {
         var armed = armedButtons.size
@@ -262,7 +264,7 @@ class PassthroughTouchClient internal constructor(
         }
     }
 
-    private fun <T> onMain(fallback: T, block: () -> T): T {
+    private fun <T> onMain(fallback: T, timeoutMs: Long = SYNC_TIMEOUT_MS, block: () -> T): T {
         if (main.isMain()) return block()
         val latch = CountDownLatch(1)
         val result = AtomicReference<T>()
@@ -278,7 +280,7 @@ class PassthroughTouchClient internal constructor(
         }
         if (!posted) return fallback
         val completed = try {
-            latch.await(SYNC_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             false

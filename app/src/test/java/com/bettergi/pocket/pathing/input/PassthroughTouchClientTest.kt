@@ -69,6 +69,23 @@ class PassthroughTouchClientTest {
     }
 
     @Test
+    fun `review cannot wait a second timeout for queued overlay cleanup`() {
+        val channel = MainInputChannel(RecordingBridge())
+        val main = QueuedMain()
+        try {
+            val session = channel.open(InputTask.PATHING)!!
+            val client = PassthroughTouchClient(FakeOverlay(), AccessibilityTouchClient(session), main) { true }
+            val result = async("Review") { client.revokePermitAndRelease(40) }
+            val restore = main.next()
+            assertFalse(result.get(500, TimeUnit.MILLISECONDS))
+            restore.second()
+            assertTrue(session.cancelAndWait())
+        } finally {
+            channel.close()
+        }
+    }
+
+    @Test
     fun `stop while waiting for passthrough update prevents tap and restores once`() {
         val bridge = RecordingBridge()
         val channel = MainInputChannel(bridge = bridge, batchIds = { 20L })

@@ -172,7 +172,7 @@ class GameInput(
         return client.revokePermitAndRelease(timeoutMs)
     }
 
-    fun reopenRouteActions(): Boolean = client.reopenPermit()
+    fun reopenRouteActions(deadlineElapsedMs: Long? = null): Boolean = client.reopenPermit(deadlineElapsedMs)
 
     /** 每个独立动作开始和退出时都清空排队操作，并等待所有触点实际抬起。 */
     fun <T> withReleasedInput(action: () -> T): T {

@@ -459,7 +459,57 @@ class ForegroundEvidenceTest {
     private val permits = InputPermitAuthority(
         permitAllowed = { authority.businessInputBlockReason(it.packageName) == null },
     )
-    private val guard = ForegroundPermitGuard(authority, permits) {}
+    private val stops = mutableListOf<Long>()
+    private val guard = ForegroundPermitGuard(authority, permits) { _, unknownAt -> stops += unknownAt }
+
+    private fun transitionTo(pkg: String) {
+        authority.windowChanged(pkg, true)
+        guard.refresh { authority.observeProjection(DISPLAY, false) }
+    }
+
+    @Test
+    fun `brief background between reads after unknown revocation still sends a hard stop`() {
+        val route = startRoute()
+        transitionTo("com.android.systemui")
+        assertNull(permits.activePermit())
+        transitionTo(OFFICIAL)
+        assertEquals(ForegroundStatus.FOREGROUND, authority.snapshot().status)
+        transitionTo("other.app")
+        transitionTo(OFFICIAL)
+        assertEquals(ForegroundStatus.FOREGROUND, authority.snapshot().status)
+        assertEquals(listOf(1000L, -1L), stops)
+        assertNull(guard.reopen(PermitReview(route, now + 1000), 2).permit)
+    }
+
+    @Test
+    fun `authority rejects a delayed bridge request even with a later caller deadline`() {
+        val route = startRoute()
+        transitionTo("com.android.systemui")
+        now += 500
+        frame(2)
+        transitionTo("com.android.systemui")
+        now += 500
+        frame(3)
+        transitionTo(OFFICIAL)
+        assertNull(authority.businessInputBlockReason(OFFICIAL))
+        assertNull(guard.reopen(PermitReview(route, now + 500), 2).permit)
+        assertNull(permits.activePermit())
+    }
+
+    @Test
+    fun `same route can renew once before both deadlines`() {
+        val route = startRoute()
+        transitionTo("com.android.systemui")
+        now += 200
+        transitionTo(OFFICIAL)
+        frame(2)
+        val review = PermitReview(route, now + 800)
+        val next = guard.reopen(review, 2).permit!!
+        assertEquals(route.copy(batchId = 2), next)
+        permits.revoke(next)
+        assertNull(guard.reopen(review, 3).permit)
+    }
+
     private val liveness = CaptureLivenessCoordinator(
         nowElapsedMs = { now },
         scheduler = CaptureDeadlineScheduler { _, _ -> CaptureScheduledTask {} },

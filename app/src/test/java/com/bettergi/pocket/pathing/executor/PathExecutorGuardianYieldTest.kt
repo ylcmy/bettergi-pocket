@@ -211,7 +211,7 @@ class PathExecutorGuardianYieldTest {
             events += "revoke"
             return releaseAllAndWait(timeoutMs)
         }
-        override fun reopenPermit(): Boolean = record("reopen")
+        override fun reopenPermit(deadlineElapsedMs: Long?): Boolean = record("reopen")
 
         private fun record(name: String): Boolean {
             events += name
