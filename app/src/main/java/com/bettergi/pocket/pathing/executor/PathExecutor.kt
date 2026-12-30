@@ -7,7 +7,6 @@ import com.bettergi.pocket.pathing.common.Point2f
 import com.bettergi.pocket.pathing.input.CameraControl
 import com.bettergi.pocket.pathing.input.GameInput
 import com.bettergi.pocket.pathing.input.InputResult
-import com.bettergi.pocket.pathing.input.TouchReleaseException
 import com.bettergi.pocket.pathing.map.SceneMap
 import com.bettergi.pocket.pathing.map.MapManager
 import com.bettergi.pocket.pathing.minimap.MiniMapLocator
@@ -183,13 +182,6 @@ class PathExecutor(
                     segmentError = e.message
                     log(e.message ?: "路线结束")
                     break
-                } catch (e: RouteAbortException) {
-                    throw e
-                } catch (e: TouchReleaseException) {
-                    throw e
-                } catch (e: CancellationException) {
-                    segmentError = "地图追踪被取消。"
-                    break
                 } catch (e: RetryNoCountException) {
                     segmentError = e.message
                     startSkip(segmentIndex, activePoint)
@@ -284,6 +276,7 @@ class PathExecutor(
         var aligned = false
         var alignmentFrames = 0
         var walkPrepared = false
+        var reviewed: GuardedFrame? = null
         fun resetAfterYield() {
             previousPosition = null
             history.clear()
@@ -301,11 +294,13 @@ class PathExecutor(
             stablePosition = Point2f.DEFAULT
             position = Point2f.DEFAULT
         }
-        while (!runtime.cancelled) {
-            val guarded = nextGuardedFrame()
+        while (true) {
+            val guarded = reviewed ?: nextGuardedFrame()
+            reviewed = null
             val screen = guarded.frame
             val miniMap = locator.extract(screen.bgr)
             try {
+                runtime.delay(0)
                 if (guarded.yielded) resetAfterYield()
                 if (!walkPrepared) {
                     var yielded = false
@@ -320,7 +315,8 @@ class PathExecutor(
                     }
                 }
                 // 与 BGI 相同：同一帧既定位又算视角，小地图只裁一次
-                val sample = positionAndTime(screen, miniMap, waypoint)
+                val sample = guarded.groundFix?.let { PositionSample(it, 0) }
+                    ?: positionAndTime(screen, miniMap, waypoint)
                 position = sample.point
                 extraMs = sample.extraMs
                 if (guarded.yielded && position.isDefault) {
@@ -489,7 +485,16 @@ class PathExecutor(
                     pickupNow()
                     lastPickupAtMs = nowMs()
                 }
-                runtime.delay(PathingSettings.FRAME_INTERVAL_MS)
+                val review = runtime.review
+                if (review != null) {
+                    val eligible = waypoint.moveMode == MoveMode.Walk && sample.reliable &&
+                        vision.motionStatus(screen.bgr) == MotionStatus.Ground
+                    reviewed = review.afterWalk(runtime, input, screen, PathingSettings.FRAME_INTERVAL_MS, eligible) {
+                        groundFix(it, waypoint)
+                    }
+                } else {
+                    runtime.delay(PathingSettings.FRAME_INTERVAL_MS)
+                }
             } finally {
                 miniMap?.release()
                 screen.bgr.release()
@@ -730,6 +735,21 @@ class PathExecutor(
         }
     }
 
+    /** 复核只读当前帧，禁止复用旧位置或打开大地图兜底。 */
+    private fun groundFix(frame: CapturedBgrFrame, waypoint: WaypointForTrack): Point2f? {
+        if (routeGuard.observe(frame.bgr).scene != RouteScene.World ||
+            vision.motionStatus(frame.bgr) != MotionStatus.Ground) return null
+        val miniMap = locator.extract(frame.bgr)
+        try {
+            val point = positionProbe?.invoke(frame, waypoint) ?: miniMap?.let {
+                Navigation.getPosition(it, waypoint.mapName, waypoint.mapMatchMethod)
+            } ?: return null
+            return point.takeIf { !it.isDefault && Navigation.getDistance(waypoint.imageX, waypoint.imageY, it) <= 500 }
+        } finally {
+            miniMap?.release()
+        }
+    }
+
     /**
      * 来源：BGI `GetPositionAndTime`。没有新画面或小地图不在画面内时按识别失败 (0,0) 处理，
      * 仍走 `misidentification` 的兜底。
@@ -740,6 +760,7 @@ class PathExecutor(
             miniMap != null -> Navigation.getPosition(miniMap, waypoint.mapName, waypoint.mapMatchMethod)
             else -> Point2f.DEFAULT
         }
+        val detected = !position.isDefault
         var extra = 0
         val distance = Navigation.getDistance(waypoint.imageX, waypoint.imageY, position)
         val types = waypoint.misidentification.types
@@ -778,7 +799,7 @@ class PathExecutor(
         } else {
             previousPosition = position
         }
-        return PositionSample(position, extra)
+        return PositionSample(position, extra, detected && distance <= 500)
     }
 
     /** 卡死脱困用的原始定位，不走识别失败兜底（BGI `TrapEscaper` 直接调 `Navigation.GetPosition`）。 */
@@ -889,5 +910,5 @@ class PathExecutor(
 
     private fun format(value: Double): String = String.format(java.util.Locale.US, "%.1f", value)
 
-    private data class PositionSample(val point: Point2f, val extraMs: Int)
+    private data class PositionSample(val point: Point2f, val extraMs: Int, val reliable: Boolean = true)
 }

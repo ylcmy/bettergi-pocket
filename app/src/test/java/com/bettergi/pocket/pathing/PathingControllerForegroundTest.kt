@@ -98,6 +98,15 @@ class PathingControllerForegroundTest {
 
     @Test
     fun `route stops when foreground becomes unknown and does not auto reopen`() {
+        checkForegroundStop(notified = false)
+    }
+
+    @Test
+    fun `unknown event during route loading stops immediately without waiting for polling`() {
+        checkForegroundStop(notified = true)
+    }
+
+    private fun checkForegroundStop(notified: Boolean) {
         val current = AtomicReference(foreground())
         val bridge = RecordingBridge()
         val channel = MainInputChannel(bridge = bridge, batchIds = { 78L })
@@ -128,8 +137,12 @@ class PathingControllerForegroundTest {
                     connectionId = "conn",
                 ),
             )
-            Thread.sleep(550)
-            continueRoutes.countDown()
+            if (notified) {
+                controller.onForegroundUnknown(200L, "通知栏或系统界面遮挡")
+            } else {
+                Thread.sleep(550)
+                continueRoutes.countDown()
+            }
             assertTrue("route must stop after foreground unknown", finished.await(3, TimeUnit.SECONDS))
             assertTrue(
                 "route must not auto-review or reopen a batch: ${bridge.openedPackages}",

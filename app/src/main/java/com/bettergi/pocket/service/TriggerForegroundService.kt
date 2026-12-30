@@ -93,6 +93,7 @@ class TriggerForegroundService : Service() {
                     handleInputUnavailable(
                         intent.getStringExtra(InputAccessibilityService.EXTRA_REASON)
                             ?: "输入已被停止",
+                        intent.getLongExtra(InputAccessibilityService.EXTRA_UNKNOWN_AT, -1L),
                     )
                 }
             }
@@ -391,11 +392,12 @@ class TriggerForegroundService : Service() {
         }
     }
 
-    private fun handleInputUnavailable(reason: String) {
+    private fun handleInputUnavailable(reason: String, unknownAt: Long = -1L) {
         if (shutDown) return
         Log.w(TAG, "input unavailable: $reason")
         if (::pathingController.isInitialized) {
-            pathingController.stop()
+            if (unknownAt >= 0) pathingController.onForegroundUnknown(unknownAt, reason)
+            else pathingController.stop()
         }
         if (::engine.isInitialized) {
             engine.onInputUnavailable()

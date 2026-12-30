@@ -1,6 +1,7 @@
 package com.bettergi.pocket.pathing
 
 import android.os.Build
+import android.os.SystemClock
 import com.bettergi.pocket.genshin.GenshinPackages
 import com.bettergi.pocket.input.ForegroundReason
 import com.bettergi.pocket.input.ForegroundState
@@ -11,6 +12,7 @@ import com.bettergi.pocket.input.InputSession
 import com.bettergi.pocket.input.InputTask
 import com.bettergi.pocket.input.MainInputChannel
 import com.bettergi.pocket.input.sharedInputChannel
+import com.bettergi.pocket.pathing.executor.ForegroundReview
 import com.bettergi.pocket.pathing.executor.LocationReadout
 import com.bettergi.pocket.pathing.executor.LocationReadoutChecks
 import com.bettergi.pocket.pathing.executor.PathExecutor
@@ -131,6 +133,17 @@ class PathingController(
         }
     }
 
+    fun onForegroundUnknown(at: Long, reason: String) {
+        synchronized(lock) {
+            val current = runtime ?: return
+            if (current.cancelled || current.review?.notifyUnknown(at) == true) return
+            routeAfterReadout = false
+            activeSession?.cancel()
+            current.cancel("$reason，未确认普通地面步行，无法复核")
+            worker?.interrupt()
+        }
+    }
+
     private fun startReadoutLocked() {
         val layout = try {
             loadLayout()
@@ -212,6 +225,7 @@ class PathingController(
         val layout: PathingLayout? = null,
         val size: Pair<Int, Int>? = null,
         val packageName: String? = null,
+        val connection: String? = null,
     )
 
     private fun checkRoutePrerequisites(): RoutePrerequisites {
@@ -266,7 +280,7 @@ class PathingController(
         }
         val missing = missingCalibration(layout)
         if (missing.isNotEmpty()) return refused("还没标定：${missing.joinToString("、")}")
-        return RoutePrerequisites(PathingPreflight(), layout, size, boundPackage)
+        return RoutePrerequisites(PathingPreflight(), layout, size, boundPackage, foreground?.connectionId)
     }
 
     private fun startRouteLocked() {
@@ -276,7 +290,10 @@ class PathingController(
         val size = prerequisites.size!!
         val layout = prerequisites.layout!!
         val boundPackage = prerequisites.packageName
-        val runtime = PathingRuntime(frames, stopCheck = { routeStopReason(boundPackage) })
+        val review = if (boundPackage != null && prerequisites.connection != null && foregroundState != null) {
+            ForegroundReview(boundPackage, prerequisites.connection, SystemClock::elapsedRealtime, foregroundState)
+        } else null
+        val runtime = PathingRuntime(frames, review = review, stopCheck = { routeStopReason(boundPackage, review) })
         this.runtime = runtime
         TaskGate.enterExclusive()
         job = Job.Route
@@ -303,9 +320,15 @@ class PathingController(
                     nextSession.cancel()
                     return@reopen null
                 }
-                session = nextSession
-                runTouch = nextTouch
-                activeSession = nextSession
+                synchronized(lock) {
+                    if (runtime.cancelled || !nextSession.isActive()) {
+                        nextSession.cancel()
+                        return@reopen null
+                    }
+                    session = nextSession
+                    runTouch = nextTouch
+                    activeSession = nextSession
+                }
                 nextTouch
             })
             try {
@@ -438,10 +461,11 @@ class PathingController(
     }
 
     /** 设计第 6 节的停止来源：屏幕共享停止、无障碍断开、原神离开前台。 */
-    private fun routeStopReason(boundPackage: String? = null): String? {
+    private fun routeStopReason(boundPackage: String?, review: ForegroundReview?): String? {
         val foreground = foregroundState?.invoke()
         val foregroundStop = if (foreground != null) {
             when {
+                foreground.status == ForegroundStatus.UNKNOWN && review?.observeUnknown(foreground) == true -> null
                 foreground.status != ForegroundStatus.FOREGROUND -> foreground.reason
                 boundPackage != null && foreground.packageName != boundPackage ->
                     "绑定的客户端已不在前台：$boundPackage"
