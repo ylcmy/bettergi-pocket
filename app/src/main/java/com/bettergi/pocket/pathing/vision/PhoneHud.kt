@@ -51,9 +51,9 @@ class PhoneHud(
 
     override fun isInBigMap(frame: Mat): Boolean = mapChrome(frame) != null
 
-    override fun closeButton(frame: Mat): Pair<Int, Int>? {
+    override fun mapCloseButton(frame: Mat): Pair<Int, Int>? {
         val hit = hit(frame, mapClose, CLOSE_ROI, Threshold.MAP_CHROME)
-            ?: hit(frame, panelClose, CLOSE_ROI, Threshold.MAP_CHROME)
+            ?: regionPanelClose(frame)
             ?: return null
         return hit.centerX to hit.centerY
     }
@@ -106,13 +106,15 @@ class PhoneHud(
     private fun mapChrome(frame: Mat): TemplateHit? {
         return hit(frame, mapSettings, SETTINGS_ROI, Threshold.MAP_CHROME)
             ?: hit(frame, mapClose, CLOSE_ROI, Threshold.MAP_CHROME)
-            ?: regionPanelClose(frame)
+            ?: regionTitleHit(frame)
     }
+
+    private fun regionTitleHit(frame: Mat) =
+        regionTitle?.let { hit(frame, it, REGION_TITLE_ROI, Threshold.MAP_CHROME) }
 
     private fun regionPanelClose(frame: Mat): TemplateHit? {
         // 地区名单会隐藏普通地图按钮；同时核对“地图”标题，避免把其他页面的叉号当成大地图。
-        val title = regionTitle ?: return null
-        if (hit(frame, title, REGION_TITLE_ROI, Threshold.MAP_CHROME) == null) return null
+        if (regionTitleHit(frame) == null) return null
         return hit(frame, panelClose, CLOSE_ROI, Threshold.MAP_CHROME)
     }
 

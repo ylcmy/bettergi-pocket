@@ -40,15 +40,31 @@ class PhoneMapTemplateTest {
         try {
             val closeTarget = frame.submat(Rect(2500, 0, close.cols(), close.rows()))
             try { close.copyTo(closeTarget) } finally { closeTarget.release() }
-            assertTrue(hud.closeButton(frame) != null)
+            assertNull(hud.mapCloseButton(frame))
+            assertNull(hud.anomalyCloseTarget(frame))
             assertFalse(hud.isRegionPanelOpen(frame))
             assertFalse(hud.isInBigMap(frame))
             val titleTarget = frame.submat(Rect(1830, 35, templates[8].cols(), templates[8].rows()))
             try { templates[8].copyTo(titleTarget) } finally { titleTarget.release() }
+            assertEquals(2954 to 71, hud.mapCloseButton(frame))
+            assertNull(hud.anomalyCloseTarget(frame))
             assertTrue(hud.isRegionPanelOpen(frame))
             assertTrue(hud.isInBigMap(frame))
             assertTrue(hud.isOpen(frame))
             assertFalse(hud.isWorldUi(frame))
+            // 遮挡或列表过渡中，单独一项地图证据就要保护页面。
+            for ((icon, x, y) in listOf(
+                Triple(templates[8], 1830, 35),
+                Triple(templates[2], 50, 1600),
+                Triple(templates[1], 2800, 50),
+            )) {
+                frame.setTo(Scalar(0.0))
+                val roi = frame.submat(Rect(x, y, icon.cols(), icon.rows()))
+                try { icon.copyTo(roi) } finally { roi.release() }
+                assertTrue(hud.isInBigMap(frame))
+                assertEquals(icon === templates[1], hud.mapCloseButton(frame) != null)
+                assertNull(hud.anomalyCloseTarget(frame))
+            }
         } finally {
             frame.release(); close.release(); templates.forEach { it.release() }
         }

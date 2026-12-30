@@ -4,10 +4,12 @@ import com.bettergi.pocket.pathing.ControlPoint
 import com.bettergi.pocket.pathing.common.Point2f
 import com.bettergi.pocket.pathing.executor.PathingRuntime
 import com.bettergi.pocket.pathing.input.GameInput
+import com.bettergi.pocket.pathing.input.TouchReleaseException
 import com.bettergi.pocket.pathing.map.MapManager
 import com.bettergi.pocket.pathing.map.TeyvatMap
 import com.bettergi.pocket.pathing.minimap.MiniMapLocator
 import com.bettergi.pocket.pathing.model.HandledException
+import com.bettergi.pocket.pathing.model.RouteAbortException
 import org.opencv.core.Mat
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
@@ -200,13 +202,37 @@ class MapTeleport(
     }
 
     override fun closeMap() {
-        val frame = runtime.nextFrame(500) ?: return
         try {
-            val close = bigMap.closeButton(frame.bgr) ?: return
-            input.tapNative(close.first, close.second)
-        } finally {
-            frame.bgr.release()
+            closeMapAndWait()
+        } catch (error: Throwable) {
+            if (!input.revokeRouteActions()) throw TouchReleaseException()
+            throw error
         }
+    }
+
+    private fun closeMapAndWait() {
+        var regionTapped = false
+        var mapTapped = false
+        // 沿用 WaitForCloseMap 的十次轮询，过渡期间同一层只点一次。
+        for (attempt in 0..10) {
+            if (attempt > 0) runtime.delay(200)
+            val frame = runtime.nextFrameInSession(500) ?: break
+            try {
+                if (bigMap.isWorldUi(frame.bgr)) return
+                if (mapTapped || !bigMap.isOpen(frame.bgr) || attempt == 10) continue
+                val region = bigMap.isRegionPanelOpen(frame.bgr)
+                if (region && regionTapped) continue
+                val close = bigMap.mapCloseButton(frame.bgr) ?: continue
+                    runtime.checkActive()
+                if (!input.tapNative(close.first, close.second).succeeded) {
+                    throw RouteAbortException("关闭地图点击失败，地图追踪已终止。")
+                }
+                if (region) regionTapped = true else mapTapped = true
+            } finally {
+                frame.bgr.release()
+            }
+        }
+        throw RouteAbortException("未确认返回主界面，地图追踪已终止。")
     }
 
     private fun dragToward(targetX: Double, targetY: Double, mapName: String) {
@@ -459,7 +485,7 @@ interface BigMapUi {
     fun isOpen(frame: Mat): Boolean
     /** 地图内的地区选择名单，仍属于大地图，但需要先选择地区才能拖图。 */
     fun isRegionPanelOpen(frame: Mat): Boolean = false
-    fun closeButton(frame: Mat): Pair<Int, Int>?
+    fun mapCloseButton(frame: Mat): Pair<Int, Int>?
     fun observedIcons(frame: Mat): List<MapIcon> = emptyList()
 
     /** 传送面板上的传送按钮中心。没有模板或没看到时返回 null。 */
@@ -477,5 +503,5 @@ interface BigMapUi {
 
 object UnavailableBigMapUi : BigMapUi {
     override fun isOpen(frame: Mat) = false
-    override fun closeButton(frame: Mat) = null
+    override fun mapCloseButton(frame: Mat) = null
 }

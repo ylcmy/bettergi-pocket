@@ -164,7 +164,6 @@ class PathExecutorGuardianYieldTest {
         override fun motionStatus(frame: Mat): MotionStatus = MotionStatus.Other
         override fun isInMainUi(frame: Mat): Boolean = frames.state(frame).mainUi
         override fun isInBigMap(frame: Mat): Boolean = false
-        override fun closeButton(frame: Mat): Pair<Int, Int>? = null
         override fun inDialogue(frame: Mat): Boolean = frames.state(frame).dialogue
         override fun lastDialogueOption(frame: Mat): Pair<Int, Int>? = null
         override fun zhongliSkillVisible(frame: Mat): Boolean = false

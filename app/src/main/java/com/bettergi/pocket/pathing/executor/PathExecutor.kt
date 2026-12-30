@@ -786,7 +786,6 @@ class PathExecutor(
                         log("地图中心点识别失败！")
                     }
                     teleport.closeMap()
-                    waitForMainUi()
                     extra = (nowMs() - started).toInt()
                     log("未识别到具体路径，打开地图计算中心点(${format(position.x.toDouble())}, ${format(position.y.toDouble())})")
                 }
@@ -836,19 +835,6 @@ class PathExecutor(
             vision.gadgetCooldownSeconds(guarded.frame.bgr)
         } finally {
             guarded.frame.bgr.release()
-        }
-    }
-
-    private fun waitForMainUi() {
-        runtime.delay(200)
-        repeat(10) {
-            val frame = runtime.nextFrame(LocationReport.FRESH_FRAME_TIMEOUT_MS) ?: return
-            try {
-                if (vision.isInMainUi(frame.bgr)) return
-            } finally {
-                frame.bgr.release()
-            }
-            runtime.delay(200)
         }
     }
 
