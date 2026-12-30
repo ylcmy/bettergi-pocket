@@ -15,6 +15,7 @@ class PathingRuntime(
     private val frames: PathingFrameSource,
     private val sleep: (Long) -> Unit = { Thread.sleep(it) },
     private val nanoTime: () -> Long = { System.nanoTime() },
+    val review: ForegroundReview? = null,
     private val stopCheck: (() -> String?)? = null,
 ) {
     @Volatile
@@ -30,7 +31,8 @@ class PathingRuntime(
     private var stopCheckedAtNs = 0L
     private var stopCheckedOnce = false
 
-    fun cancel() {
+    fun cancel(reason: String? = null) {
+        if (reason != null) stopReason = reason
         cancelled = true
     }
 

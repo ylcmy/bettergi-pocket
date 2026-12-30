@@ -1,6 +1,7 @@
 package com.bettergi.pocket.pathing.executor
 
 import com.bettergi.pocket.capture.CapturedBgrFrame
+import com.bettergi.pocket.pathing.common.Point2f
 import com.bettergi.pocket.pathing.input.GameInput
 import com.bettergi.pocket.pathing.input.TouchReleaseException
 import com.bettergi.pocket.pathing.model.RouteAbortException
@@ -24,6 +25,7 @@ internal data class GuardedFrame(
     val frame: CapturedBgrFrame,
     val observation: RouteObservation,
     val yielded: Boolean,
+    val groundFix: Point2f? = null,
 )
 
 /** 路线动作前按保护界面、剧情、主界面的顺序判断；命中后先撤销并确认释放输入。 */

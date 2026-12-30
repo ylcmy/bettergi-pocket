@@ -188,11 +188,12 @@ class InputAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun requestMainStop(reason: String) {
+    private fun requestMainStop(reason: String, unknownAt: Long = -1L) {
         sendBroadcast(
             Intent(ACTION_INPUT_STOP_REQUESTED)
                 .setPackage(packageName)
-                .putExtra(EXTRA_REASON, reason),
+                .putExtra(EXTRA_REASON, reason)
+                .putExtra(EXTRA_UNKNOWN_AT, unknownAt),
         )
     }
 
@@ -313,7 +314,10 @@ class InputAccessibilityService : AccessibilityService() {
                 if (instance === this) composer?.releaseAll()
             }
         }
-        requestMainStop(reason)
+        val state = foregroundEvidence.snapshot()
+        val reviewable = state.status == ForegroundStatus.UNKNOWN &&
+            state.reasonCode != ForegroundReason.LOCK_SCREEN && state.reasonCode != ForegroundReason.NOT_CONNECTED
+        requestMainStop(reason, if (reviewable) state.observedAtElapsedMs else -1L)
     }
 
     private fun currentDisplaySize(): IntSize? {
@@ -472,6 +476,7 @@ class InputAccessibilityService : AccessibilityService() {
         const val EXTRA_A11Y_CONNECTED = "connected"
         const val EXTRA_A11Y_RECONNECTED = "reconnected"
         const val EXTRA_REASON = "reason"
+        const val EXTRA_UNKNOWN_AT = "foreground_unknown_elapsed_ms"
         private const val AUTHORITY_SUFFIX = ".a11y"
         private const val METHOD_STATUS = "status"
         private const val METHOD_CLICK = "click"

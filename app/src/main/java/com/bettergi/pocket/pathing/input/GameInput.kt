@@ -167,9 +167,9 @@ class GameInput(
         return InputResult.Ok
     }
 
-    fun revokeRouteActions(): Boolean {
+    fun revokeRouteActions(timeoutMs: Long = 3000L): Boolean {
         viewTouch = null
-        return client.revokePermitAndRelease()
+        return client.revokePermitAndRelease(timeoutMs)
     }
 
     fun reopenRouteActions(): Boolean = client.reopenPermit()
