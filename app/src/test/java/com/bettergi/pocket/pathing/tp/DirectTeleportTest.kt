@@ -101,6 +101,112 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
         assertTrue(writes.isEmpty())
     }
 
+    private val upper = TeleportRow("璃月港", 800, 140, "domain")
+    private val lower = TeleportRow("蒙德城", 820, 250, "waypoint")
+    private var showList = false
+    private var stable = false
+    private var scans = 0
+    override fun teleportRows(frame: Mat): List<TeleportRow> {
+        check(showList && page == Page.Map)
+        scans++
+        onScan()
+        return listOf(lower, upper)
+    }
+
+    override fun isTeleportRowStable(previous: TeleportRow, current: TeleportRow, elapsedMs: Long) =
+        if (stable) previous == current && elapsedMs > 0
+        else super.isTeleportRowStable(previous, current, elapsedMs)
+
+    @Test fun verifiedRowStillNeedsPanelAndConfirmedArrival() {
+        showList = true
+        stable = true
+        loading = listOf(Page.Loading, Page.World, Page.World)
+        val result = execute(point)
+        assertTrue(result.errorMessage, result.isSuccess)
+        assertEquals(2, scans)
+        assertEquals(listOf(miniMap, click, 820 to 250, button), taps)
+        assertEquals(listOf(Point2f(960f, 544f)), writes)
+    }
+
+    @Test fun unverifiedListTimesOutWithoutTappingOrStartingNextSegment() {
+        showList = true
+        val result = execute(point, point)
+        assertFalse(result.isSuccess)
+        assertTrue(scans >= 2)
+        assertEquals(listOf(miniMap, click), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    private var onScan: () -> Unit = {}
+
+    @Test fun forcedListUsesTopRowAndCannotSkipPanelIdentityForNormalTargets() {
+        showList = true
+        stable = true
+        loading = listOf(Page.World, Page.World)
+        assertTrue(execute(point.copy(action = PathAction.ForceTp, actionCode = "force_tp")).isSuccess)
+        assertEquals(listOf(miniMap, click, 800 to 140, button), taps)
+        taps.clear()
+        writes.clear()
+        identity = TeleportIdentity("璃月港")
+        assertFalse(execute(point).isSuccess)
+        assertEquals(listOf(miniMap, click, 820 to 250), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun rejectedRowTapAbortsBeforePanel() {
+        showList = true
+        stable = true
+        failedTap = 3
+        assertFalse(execute(point, point).isSuccess)
+        assertEquals(listOf(miniMap, click, 820 to 250), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun revokedPermitDuringRescanPreventsRowTap() {
+        showList = true
+        stable = true
+        onScan = { if (scans == 2) stopReason = "许可失效" }
+        assertThrows(java.util.concurrent.CancellationException::class.java) { execute(point) }
+        assertEquals(listOf(miniMap, click), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun releaseFailureDuringRescanPreventsRowTap() {
+        showList = true
+        stable = true
+        onScan = { releaseConfirmed = false }
+        assertThrows(com.bettergi.pocket.pathing.input.TouchReleaseException::class.java) { execute(point) }
+        assertEquals(listOf(miniMap, click), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun disconnectBeforeRescanPreventsRowTap() {
+        showList = true
+        stable = true
+        onScan = { changeSessionAt = sequence + 1 }
+        assertTrue(execute(point).abortBatch)
+        assertEquals(listOf(miniMap, click), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun leavingMapBeforeRescanCannotUseOldList() {
+        showList = true
+        stable = true
+        onScan = { page = Page.Loading }
+        assertFalse(execute(point).isSuccess)
+        assertEquals(1, scans)
+        assertEquals(listOf(miniMap, click), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun rowAndPanelWithoutLoadingCannotWritePosition() {
+        showList = true
+        stable = true
+        assertFalse(execute(point, point).isSuccess)
+        assertEquals(listOf(miniMap, click, 820 to 250, button), taps)
+        assertTrue(writes.isEmpty())
+    }
+
     private var onPanel: () -> Unit = {}
 
     @Test fun cancellationDuringRecognitionPreventsFinalTap() =
@@ -216,7 +322,8 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
     override fun mapCloseButton(frame: Mat) = null
     override fun zoomLevel(frame: Mat) = 2.0
     override fun observedIcons(frame: Mat) = listOf(MapIcon(960.0, 544.0, setOf("waypoint")))
-    override fun teleportButton(frame: Mat): Pair<Int, Int> {
+    override fun teleportButton(frame: Mat): Pair<Int, Int>? {
+        if (showList && taps.last() == click) return null
         onPanel()
         return button
     }

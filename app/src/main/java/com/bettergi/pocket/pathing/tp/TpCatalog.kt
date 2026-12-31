@@ -2,7 +2,11 @@ package com.bettergi.pocket.pathing.tp
 
 import com.bettergi.pocket.pathing.map.MapAssetSource
 import org.json.JSONObject
+import kotlin.math.abs
 import kotlin.math.sqrt
+
+/** 原生点击中心。iconType 为 null 表示整列 OCR 行。 */
+data class TeleportRow(val text: String, val x: Int, val y: Int, val iconType: String?)
 
 data class TpPoint(
     val id: Int,
@@ -81,22 +85,29 @@ object TpCatalog {
         return left.count { it in right }
     }
 
-    /** 名称对不上时选 Y 最大的一条；有重合时取得分最高的。 */
-    fun chooseCandidate(candidates: List<Pair<String, Double>>, targetName: String): Int {
-        if (candidates.isEmpty()) return -1
-        val target = normalizeCandidate(targetName)
-        if (target.isEmpty()) return candidates.indices.maxBy { candidates[it].second }
-        var best = 0
-        var bestScore = -1
-        candidates.forEachIndexed { index, candidate ->
-            val score = nameOverlap(candidate.first, target)
-            if (score > bestScore) {
-                bestScore = score
-                best = index
+    /** 按 Y 升序评分，返回原列表索引。同分（含零分）保留最上行。 */
+    fun chooseCandidate(candidates: List<Pair<String, Double>>, targetName: String): Int =
+        candidates.indices.filter { normalizeCandidate(candidates[it].first).length > 1 }
+            .sortedBy { candidates[it].second }
+            .maxByOrNull { nameOverlap(candidates[it].first, targetName) } ?: -1
+
+    fun selectRow(rows: List<TeleportRow>, targetName: String, scale: Double = 1.0): TeleportRow? {
+        val icons = mutableListOf<TeleportRow>()
+        // BGI HasSameMapChooseCandidate：同一图标附近的重复模板命中只保留一次。
+        val tolerance = 6 * scale
+        for (row in rows.sortedWith(compareBy({ it.y }, { it.x }))) {
+            if (row.iconType.isNullOrBlank() || normalizeCandidate(row.text).length < 2) continue
+            if (icons.none { abs(it.x - row.x) <= tolerance && abs(it.y - row.y) <= tolerance }) {
+                icons += row
             }
         }
-        if (bestScore <= 0) return candidates.indices.maxBy { candidates[it].second }
-        return best
+        if (icons.isNotEmpty()) {
+            val index = chooseCandidate(icons.map { it.text to it.y.toDouble() }, targetName)
+            return icons[index]
+        }
+        val target = normalizeCandidate(targetName)
+        if (target.length < 2) return null
+        return rows.singleOrNull { it.iconType == null && normalizeCandidate(it.text) == target }
     }
 
     internal fun normalizeCandidate(text: String): String {
