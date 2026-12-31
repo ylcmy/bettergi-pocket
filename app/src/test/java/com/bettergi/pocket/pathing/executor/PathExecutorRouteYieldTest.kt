@@ -213,8 +213,31 @@ class PathExecutorRouteYieldTest {
     }
 
     @Test
+    fun `close requires two matching fresh frames after confirmed release`() {
+        val popup = FrameState(mainUi = false, close = 7 to 8)
+        for (pair in listOf(
+            popup.copy(sequence = 1) to popup,
+            popup to popup.copy(sequence = 2),
+            popup to popup.copy(session = 2),
+            popup.copy(arrival = 10100) to popup,
+            popup to popup.copy(arrival = 10300),
+            popup to popup.copy(kind = AnomalyCloseKind.Back),
+            popup to popup.copy(close = 80 to 8),
+            popup to FrameState(),
+        )) {
+            val h = Harness(listOf(popup, pair.first, pair.second))
+            assertTrue(h.executor.execute(h.route).abortBatch)
+            assertEquals(pair.toString(), listOf("revoke"), h.events.filterNot { it == "releaseAllAndWait" })
+        }
+        val h = Harness(List(3) { popup })
+        h.touch.revokeResult = false
+        assertThrows(TouchReleaseException::class.java) { h.executor.execute(h.route) }
+        assertFalse(h.events.any { it == "reopen" || it.startsWith("tap:") })
+    }
+
+    @Test
     fun `route close cannot outlive cancellation permit loss or capture session`() {
-        val states = listOf(FrameState(mainUi = false, close = 7 to 8)) +
+        val states = List(3) { FrameState(mainUi = false, close = 7 to 8) } +
             List(15) { FrameState(session = 2, atTarget = true) }
         val stopped = Harness(states)
         stopped.touch.onRevoke = { stopped.runtime.cancel() }
@@ -271,11 +294,10 @@ class PathExecutorRouteYieldTest {
     @Test
     fun `cooking close target wins over dialogue and relocates from the next frame`() {
         val harness = Harness(
-            listOf(
+            List(3) {
                 FrameState(close = 7 to 8, kind = AnomalyCloseKind.Cooking, cooking = true,
-                    dialogue = true, option = 5 to 6, mainUi = false),
-                FrameState(mainUi = true, atTarget = true),
-            ) + List(10) { FrameState(mainUi = true, atTarget = true) },
+                    dialogue = true, option = 5 to 6, mainUi = false)
+            } + List(11) { FrameState(atTarget = true) },
         )
 
         val result = harness.executor.execute(harness.route)
@@ -285,13 +307,87 @@ class PathExecutorRouteYieldTest {
         val revoke = events.indexOf("revoke")
         val reopen = events.indexOf("reopen")
         val close = events.indexOf("tap:7:8")
-        val relocated = events.indexOf("locate:2")
+        val relocated = events.indexOf("locate:4")
         assertTrue(revoke >= 0 && reopen > revoke)
         assertTrue(close > reopen && relocated > close)
         assertFalse(events.contains("tap:5:6"))
         assertFalse(
             events.subList(reopen, relocated).any { it.startsWith("pad") || it == "tap:90:90" },
         )
+    }
+
+    @Test
+    fun `verify after settling without repeating a drifting target or resuming on stale evidence`() {
+        val popup = FrameState(mainUi = false, close = 7 to 8)
+        val prefix = List(3) { popup }
+        val world = FrameState(atTarget = true)
+        val success = Harness(prefix + world.copy(lost = true, arrival = 10699) + List(11) { world })
+        var tappedAt = 0L
+        success.touch.onTap = { if (tappedAt == 0L) tappedAt = success.nowMs() }
+        var locatedAt = 0L
+        success.onLocate = { locatedAt = success.nowMs() }
+        assertTrue(success.executor.execute(success.route).isSuccess)
+        assertTrue("locate:5" in success.events)
+        assertTrue(locatedAt - tappedAt in 500L..650L)
+
+        for (tail in listOf(
+            List(3) { popup.copy(close = 9 to 10) },
+            listOf(popup.copy(close = 24 to 8), popup.copy(close = 13 to 8), popup.copy(close = 9 to 8)),
+            listOf(world.copy(lost = true)),
+            listOf(world.copy(sequence = 3)),
+            listOf(world.copy(mainUi = false, bigMap = true)),
+            listOf(world.copy(mainUi = false)),
+            emptyList(),
+        )) {
+            val h = Harness(prefix + tail)
+            val next = h.route.waypoints.single().copy(kind = WaypointKind.Teleport)
+            assertTrue(h.executor.execute(h.route.copy(waypoints = h.route.waypoints + next)).abortBatch)
+            assertEquals(listOf("tap:7:8"), h.events.filter { it.startsWith("tap:") || it.startsWith("pad") })
+        }
+
+        val late = Harness(prefix + List(11) { world })
+        late.onSleep = { if ("tap:7:8" in late.events) late.advance(2100) }
+        assertTrue(late.executor.execute(late.route).abortBatch)
+        assertFalse(late.events.any { it.startsWith("locate:") })
+        val stopped = Harness(prefix + List(11) { world })
+        stopped.onSleep = { if ("tap:7:8" in stopped.events) stopped.stopReason = "断链" }
+        assertThrows(CancellationException::class.java) { stopped.executor.execute(stopped.route) }
+        assertEquals("revoke", stopped.events.last { it != "releaseAllAndWait" })
+    }
+
+    @Test
+    fun `two layers then one on retry exhaust the segment budget until the next segment`() {
+        val first = List(3) { FrameState(mainUi = false, close = 7 to 8) }
+        val second = List(3) { FrameState(mainUi = false, close = 80 to 8) }
+        val world = FrameState(atTarget = true)
+        for (newSegment in listOf(false, true)) {
+            val prefix = first + second + FrameState() + first + world
+            val h = Harness(prefix + List(if (newSegment) 10 else 0) { world } + second + world + first + world)
+            h.onLocate = { if (it == 7) h.advance(240001) }
+            val next = h.route.waypoints.single().copy(kind = WaypointKind.Teleport)
+            val result = h.executor.execute(h.route.copy(waypoints = h.route.waypoints + next))
+            assertTrue(h.events.toString(), "locate:11" in h.events)
+            assertEquals(!newSegment, result.abortBatch)
+            val taps = h.events.filter { it.startsWith("tap:") && it != "tap:90:90" }
+            val expected = listOf("tap:7:8", "tap:80:8", "tap:7:8")
+            assertEquals(h.events.toString(), if (newSegment) expected + "tap:80:8" else expected, taps)
+        }
+    }
+
+    @Test
+    fun `relocation must still be active and reliable before any route action`() {
+        val popup = List(3) { FrameState(mainUi = false, close = 7 to 8) }
+        val stopped = Harness(popup + FrameState())
+        stopped.onLocate = { stopped.stopReason = "断链" }
+        assertThrows(CancellationException::class.java) { stopped.executor.execute(stopped.route) }
+        assertEquals("revoke", stopped.events.last { it != "releaseAllAndWait" })
+
+        for (bad in listOf(FrameState(lost = true), FrameState(distance = 600f))) {
+            val map = FrameState(mainUi = false, bigMap = true, mapClose = 31 to 32)
+            val h = Harness(popup + bad + map + map + List(11) { FrameState(atTarget = true) }, mapRecognition = true)
+            assertTrue(h.executor.execute(h.route).abortBatch)
+            assertEquals(listOf("tap:7:8"), h.events.filter { it.startsWith("tap:") || it.startsWith("pad") })
+        }
     }
 
     @Test
@@ -309,7 +405,9 @@ class PathExecutorRouteYieldTest {
     @Test
     fun `changing close targets remain bounded`() {
         val harness = Harness(
-            listOf(7 to 8, 9 to 10, 11 to 12, 13 to 14).map { FrameState(close = it, mainUi = false) },
+            listOf(7 to 8, 80 to 10, 11 to 90).flatMap { point ->
+                List(3) { FrameState(close = point, mainUi = false) }
+            },
         )
 
         val result = harness.executor.execute(harness.route)
@@ -317,8 +415,8 @@ class PathExecutorRouteYieldTest {
         assertFalse(result.isSuccess)
         assertTrue(result.abortBatch)
         assertEquals(1, harness.events.count { it == "tap:7:8" })
-        assertEquals(1, harness.events.count { it == "tap:9:10" })
-        assertFalse(harness.events.contains("tap:11:12"))
+        assertEquals(1, harness.events.count { it == "tap:80:10" })
+        assertFalse(harness.events.contains("tap:11:90"))
     }
 
     @Test
@@ -732,7 +830,8 @@ class PathExecutorRouteYieldTest {
         override fun padRelease(): Boolean = record("padRelease")
         override fun buttonDown(id: String, x: Int, y: Int): Boolean = record("buttonDown:$id")
         override fun buttonUp(id: String): Boolean = record("buttonUp:$id")
-        override fun tap(x: Int, y: Int, durationMs: Long): Boolean = record("tap:$x:$y", tapResult)
+        var onTap = {}
+        override fun tap(x: Int, y: Int, durationMs: Long): Boolean = record("tap:$x:$y", tapResult).also { onTap() }
         override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean = record("swipe")
         override fun dragBegin(x: Int, y: Int): Boolean = record("dragBegin")
         override fun dragStep(x: Int, y: Int, durationMs: Long): Boolean = record("dragStep")

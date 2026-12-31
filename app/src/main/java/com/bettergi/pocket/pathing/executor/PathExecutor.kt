@@ -55,7 +55,7 @@ class PathExecutor(
 ) {
     private val rotate = CameraRotateTask(runtime, input, locator, log)
     private val trap = TrapEscaper({ input.releaseAll() }, log)
-    private val routeGuard = RouteYieldGuard(runtime, input, vision, log)
+    private val routeGuard = RouteYieldGuard(runtime, input, vision, log, nowMs)
 
     private var inTrap = 0
     private var skipping = false
@@ -120,6 +120,7 @@ class PathExecutor(
         var allCompleted = true
         var firstFailure: String? = null
         for (segmentIndex in segments.indices) {
+            routeGuard.beginSegment()
             var completed = false
             var segmentError: String? = null
             var attempt = 0
@@ -228,11 +229,7 @@ class PathExecutor(
         val guarded = routeGuard.nextGuardedFrame()
         val miniMap = locator.extract(guarded.frame.bgr)
         try {
-            if (guarded.yielded) previousPosition = null
-            val position = positionAndTime(guarded.frame, miniMap, waypoint).point
-            if (guarded.yielded && position.isDefault) {
-                throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
-            }
+            val position = positionAndTime(guarded, miniMap, waypoint).point
             if (miniMap == null) return null
             val target = Navigation.getTargetOrientation(waypoint.imageX, waypoint.imageY, position)
             return rotate.rotateToApproach(target, miniMap)
@@ -323,13 +320,10 @@ class PathExecutor(
                 }
                 // 与 BGI 相同：同一帧既定位又算视角，小地图只裁一次
                 val sample = guarded.groundFix?.let { PositionSample(it, 0) }
-                    ?: positionAndTime(screen, miniMap, waypoint)
+                    ?: positionAndTime(guarded, miniMap, waypoint)
                 position = sample.point
                 extraMs = sample.extraMs
                 if (!sample.reliable) groundConfirmation.invalidate()
-                if (guarded.yielded && position.isDefault) {
-                    throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
-                }
                 frame++
                 val distance = Navigation.getDistance(waypoint.imageX, waypoint.imageY, position)
                 if (distance < 4) {
@@ -524,11 +518,7 @@ class PathExecutor(
             val miniMap = locator.extract(guarded.frame.bgr)
             var ready = false
             try {
-                if (guarded.yielded) previousPosition = null
-                val position = positionAndTime(guarded.frame, miniMap, waypoint).point
-                if (guarded.yielded && position.isDefault) {
-                    throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
-                }
+                val position = positionAndTime(guarded, miniMap, waypoint).point
                 if (position.isDefault) {
                     log("卡死回退定位失败，停止移动")
                     return false
@@ -572,11 +562,7 @@ class PathExecutor(
                 val miniMap = locator.extract(guarded.frame.bgr)
                 var move = false
                 try {
-                    if (guarded.yielded) previousPosition = null
-                    val position = positionAndTime(guarded.frame, miniMap, waypoint).point
-                    if (guarded.yielded && position.isDefault) {
-                        throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
-                    }
+                    val position = positionAndTime(guarded, miniMap, waypoint).point
                     if (Navigation.getDistance(waypoint.imageX, waypoint.imageY, position) < 2) {
                         log("已到达路径点")
                         break
@@ -698,11 +684,7 @@ class PathExecutor(
         try {
             val miniMap = locator.extract(guarded.frame.bgr)
             try {
-                previousPosition = null
-                val position = positionAndTime(guarded.frame, miniMap, waypoint).point
-                if (position.isDefault) {
-                    throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
-                }
+                positionAndTime(guarded, miniMap, waypoint)
             } finally {
                 miniMap?.release()
             }
@@ -753,17 +735,29 @@ class PathExecutor(
 
     /**
      * 来源：BGI `GetPositionAndTime`。没有新画面或小地图不在画面内时按识别失败 (0,0) 处理，
-     * 仍走 `misidentification` 的兜底。
+     * 让行后必须直接定位成功，普通帧才允许 misidentification 兜底。
      */
-    private fun positionAndTime(frame: CapturedBgrFrame?, miniMap: Mat?, waypoint: WaypointForTrack): PositionSample {
+    private fun positionAndTime(guarded: GuardedFrame, miniMap: Mat?, waypoint: WaypointForTrack): PositionSample {
+        val frame = guarded.frame
         var position = when {
-            frame != null && positionProbe != null -> positionProbe.invoke(frame, waypoint)
+            positionProbe != null -> positionProbe.invoke(frame, waypoint)
             miniMap != null -> Navigation.getPosition(miniMap, waypoint.mapName, waypoint.mapMatchMethod)
             else -> Point2f.DEFAULT
         }
         val detected = !position.isDefault
         var extra = 0
         val distance = Navigation.getDistance(waypoint.imageX, waypoint.imageY, position)
+        if (guarded.yielded) {
+            try {
+                runtime.checkActive()
+                if (!detected || (waypoint.kind != WaypointKind.Teleport && distance > 500)) {
+                    throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
+                }
+            } catch (error: Throwable) {
+                input.revokeOrFail()
+                throw error
+            }
+        }
         val types = waypoint.misidentification.types
         val unrecognized = position.isDefault && types.contains("unrecognized")
         val tooFar = distance > 500 && types.contains("pathTooFar")
@@ -807,12 +801,7 @@ class PathExecutor(
         val guarded = routeGuard.nextGuardedFrame()
         val miniMap = locator.extract(guarded.frame.bgr)
         return try {
-            if (guarded.yielded) previousPosition = null
-            val position = positionAndTime(guarded.frame, miniMap, waypoint).point
-            if (guarded.yielded && position.isDefault) {
-                throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
-            }
-            position
+            positionAndTime(guarded, miniMap, waypoint).point
         } finally {
             miniMap?.release()
             guarded.frame.bgr.release()
