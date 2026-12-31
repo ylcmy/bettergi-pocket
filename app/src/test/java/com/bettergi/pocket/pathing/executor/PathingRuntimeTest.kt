@@ -2,6 +2,7 @@ package com.bettergi.pocket.pathing.executor
 
 import com.bettergi.pocket.capture.CapturedBgrFrame
 import com.bettergi.pocket.pathing.PathingTestData
+import com.bettergi.pocket.pathing.model.RouteAbortException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -92,6 +93,32 @@ class PathingRuntimeTest {
         fresh.bgr.release()
         assertEquals(Triple(10L, 5L, 100L), calls[1])
         assertFalse(calls[1].first == null)
+    }
+
+    @Test
+    fun `same session frames abort on capture session change`() {
+        val queued = ArrayDeque(listOf(frame(1, sessionId = 7L), frame(2, sessionId = 8L)))
+        val runtime = PathingRuntime(queuedFrames(queued), sleep = {}, nanoTime = { 0L })
+        val first = runtime.nextFrameInSession(100)!!
+        assertEquals(7L, first.sessionId)
+        first.bgr.release()
+        assertThrows(RouteAbortException::class.java) { runtime.nextFrameInSession(100) }
+    }
+
+    @Test
+    fun `same session frames ignore non-advancing or missing frames`() {
+        val queued = ArrayDeque(listOf(frame(5, sessionId = 7L), frame(5, sessionId = 7L)))
+        val runtime = PathingRuntime(queuedFrames(queued), sleep = {}, nanoTime = { 0L })
+        val first = runtime.nextFrameInSession(100)!!
+        first.bgr.release()
+        assertNull(runtime.nextFrameInSession(100))
+        assertNull(runtime.nextFrameInSession(100))
+    }
+
+    private fun queuedFrames(queued: ArrayDeque<CapturedBgrFrame>) = object : PathingFrameSource {
+        override fun isCapturing() = true
+        override fun acquireNewer(afterSequence: Long, timeoutMs: Long): CapturedBgrFrame? =
+            queued.removeFirstOrNull()
     }
 
     private fun idleFrames() = object : PathingFrameSource {

@@ -60,7 +60,7 @@ class MapTeleport(
         openBigMap(mapName)
         switchCountry(target.country)
         dragToward(target.x, target.y, mapName)
-        val frame = runtime.nextFrame(500) ?: throw HandledException("打开大地图后没有新画面")
+        val frame = runtime.nextFrameInSession(500) ?: throw HandledException("打开大地图后没有新画面")
         val cursor = TeleportFrames(frame)
         try {
             if (!bigMap.isOpen(frame.bgr)) throw TeleportAbortException("点击前未确认大地图")
@@ -138,7 +138,7 @@ class MapTeleport(
     private fun switchCountry(country: String) {
         if (country.isBlank()) return
         val hub = TpCatalog.countryCenters[country] ?: return
-        val panelFrame = runtime.nextFrame(400)
+        val panelFrame = runtime.nextFrameInSession(400)
         val panelOpen = try {
             panelFrame != null && bigMap.isRegionPanelOpen(panelFrame.bgr)
         } finally {
@@ -163,7 +163,7 @@ class MapTeleport(
         }
         var recognizedNames = emptyList<String>()
         repeat(8) {
-            val frame = runtime.nextFrame(400) ?: return@repeat
+            val frame = runtime.nextFrameInSession(400) ?: return@repeat
             try {
                 val hit = CountryRegionSelector.find(frame.bgr, country, onRecognized = { recognizedNames = it })
                 if (hit != null) {
@@ -171,7 +171,7 @@ class MapTeleport(
                         throw HandledException("点击地区 $country 失败")
                     }
                     runtime.delay(800)
-                    val confirmation = runtime.nextFrame(500)
+                    val confirmation = runtime.nextFrameInSession(500)
                     if (confirmation != null) {
                         val closed = try { !bigMap.isRegionPanelOpen(confirmation.bgr) }
                             finally { confirmation.bgr.release() }
@@ -203,7 +203,7 @@ class MapTeleport(
     }
 
     private fun positionFromBigMap(mapName: String, expected: Point2f?): Point2f? {
-        val frame = runtime.nextFrame(500) ?: return null
+        val frame = runtime.nextFrameInSession(500) ?: return null
         try {
             return positionFromMat(frame.bgr, mapName, expected)
         } finally {
@@ -271,7 +271,7 @@ class MapTeleport(
         val start = readZoom()
         log("调整大地图缩放：${"%.2f".format(start)} → ${"%.2f".format(target)}（滑块）")
         val actual = MapZoom.adjust(start, target) { current, goal ->
-            val frame = runtime.nextFrame(500) ?: throw HandledException("调整大地图缩放时没有新画面")
+            val frame = runtime.nextFrameInSession(500) ?: throw HandledException("调整大地图缩放时没有新画面")
             val slider = try { bigMap.zoomSlider(frame.bgr) } finally { frame.bgr.release() }
                 ?: throw HandledException("没有识别到大地图缩放滑块")
             val targetY = slider.targetY(goal)
@@ -401,7 +401,7 @@ class MapTeleport(
 
     private fun readZoom(): Double {
         repeat(3) { attempt ->
-            val frame = runtime.nextFrame(300)
+            val frame = runtime.nextFrameInSession(300)
             try {
                 val zoom = frame?.let { bigMap.zoomLevel(it.bgr) }
                 if (zoom != null && zoom.isFinite() && zoom in 1.0..6.0) return zoom
@@ -490,7 +490,7 @@ class MapTeleport(
     }
 
     private fun isBigMapOpen(): Boolean {
-        val frame = runtime.nextFrame(200) ?: return false
+        val frame = runtime.nextFrameInSession(200) ?: return false
         try {
             return bigMap.isOpen(frame.bgr)
         } finally {

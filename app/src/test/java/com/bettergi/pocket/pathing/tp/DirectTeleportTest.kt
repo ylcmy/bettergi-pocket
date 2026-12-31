@@ -35,11 +35,12 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
     private val target = TpPoint(1, "waypoint", "蒙德城", "", 960.0, 544.0)
     private val button = 1700 to 950
     private val click = 960 to 544
+    private val miniMap = 50 to 50
 
     @Test fun timeoutStopsBeforeNextSegment() {
         val result = execute(point, point)
         assertFalse(result.isSuccess)
-        assertEquals(listOf(click, button), taps)
+        assertEquals(listOf(miniMap, click, button), taps)
         assertTrue(writes.isEmpty())
     }
 
@@ -48,26 +49,26 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
     @Test fun staleMapProjectionCannotTapOutsideScreen() {
         viewLeft = 125
         assertFalse(execute(point).isSuccess)
-        assertTrue(taps.isEmpty())
+        assertEquals(listOf(miniMap), taps)
         assertTrue(writes.isEmpty())
     }
 
     private var failedTap = 0
 
     @Test fun rejectedTapEndsRouteAtThatRequest() {
-        for (index in 1..2) {
+        for (index in 2..3) {
             taps.clear()
             failedTap = index
             val result = execute(point, point)
             assertFalse(result.isSuccess)
             assertTrue(result.errorMessage.orEmpty().contains("点击"))
-            assertEquals(listOf(click, button).take(index), taps)
+            assertEquals(listOf(miniMap, click, button).take(index), taps)
             assertTrue(writes.isEmpty())
         }
     }
 
     private enum class Page { Map, Loading, World, Both }
-    private var page = Page.Map
+    private var page = Page.World
     private var loading = emptyList<Page>()
     private var poll = 0
     private var duplicateAt = -1
@@ -96,7 +97,7 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
         disconnectAt = 3
         val result = execute(point, point)
         assertTrue(result.abortBatch)
-        assertEquals(listOf(click, button), taps)
+        assertEquals(listOf(miniMap, click, button), taps)
         assertTrue(writes.isEmpty())
     }
 
@@ -111,7 +112,7 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
     private fun assertPanelStop(stop: () -> Unit) {
         onPanel = stop
         assertThrows(java.util.concurrent.CancellationException::class.java) { execute(point, point) }
-        assertEquals(listOf(click), taps)
+        assertEquals(listOf(miniMap, click), taps)
         assertTrue(writes.isEmpty())
     }
 
@@ -123,7 +124,7 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
             identity = conflict
             taps.clear()
             assertFalse(execute(point, point).isSuccess)
-            assertEquals(listOf(click), taps)
+            assertEquals(listOf(miniMap, click), taps)
             assertTrue(writes.isEmpty())
         }
     }
@@ -133,8 +134,30 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
         loading = listOf(Page.Loading, Page.World, Page.World)
         val result = execute(point.copy(gameX = 962.0, action = PathAction.ForceTp, actionCode = "force_tp"))
         assertTrue(result.errorMessage, result.isSuccess)
-        assertEquals(listOf(962 to 544, button), taps)
+        assertEquals(listOf(miniMap, 962 to 544, button), taps)
         assertEquals(listOf(Point2f(962f, 544f)), writes)
+    }
+
+    private var changeSessionAt = Long.MAX_VALUE
+
+    @Test fun disconnectWhileReadingZoomStopsRoute() = assertPreparationAbort(4)
+    @Test fun disconnectWhileLocatingMapStopsRoute() = assertPreparationAbort(5)
+    @Test fun disconnectBeforeCoordinateTapStopsRoute() = assertPreparationAbort(6)
+
+    private fun assertPreparationAbort(at: Long) {
+        changeSessionAt = at
+        val result = execute(point, point)
+        assertTrue(result.errorMessage, result.abortBatch)
+        assertEquals(listOf(miniMap), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun unexpectedMapAfterArrivalStopsBeforeRetryOrNextSegment() {
+        loading = listOf(Page.Loading, Page.World, Page.World, Page.Map)
+        val result = execute(point, point.copy(kind = WaypointKind.Path, gameX = 1060.0), point)
+        assertTrue(result.errorMessage, result.abortBatch)
+        assertEquals(listOf(miniMap, click, button), taps)
+        assertEquals(listOf(Point2f(960f, 544f)), writes)
     }
 
     @Test fun walkingTimeoutAfterConfirmedArrivalCanRepeatTeleport() {
@@ -142,12 +165,13 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
         identity = TeleportIdentity("蒙德·城", "waypoint")
         val result = execute(point, point.copy(kind = WaypointKind.Path, gameX = 1060.0))
         assertTrue(result.errorMessage, result.isSuccess)
-        assertEquals(listOf(click, button, click, button), taps)
+        assertEquals(listOf(miniMap, click, button, miniMap, click, button), taps)
         assertEquals(List(2) { Point2f(960f, 544f) }, writes)
     }
 
     private fun execute(vararg points: Waypoint): PathingResult {
         PathingTestData.ensureOpenCv()
+        page = Page.World
         val size = IntSize(1920, 1080)
         val input = GameInput(PathingLayout(size, null), 1920, 1080, this)
         val map = object : SceneMap by TeyvatTemplateMatchMap(FileMapAssetSource(File("."))) {
@@ -157,11 +181,12 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
             override fun convertGenshinMapCoordinatesToImageCoordinates(genshinMapCoordinates: Point2f?) =
                 requireNotNull(genshinMapCoordinates)
         }
-        val teleport = MapTeleport(runtime, input, null, 1920, 1080,
-            listOf(target, target.copy(id = 2, x = 1200.0)), this, log = {}, sceneMap = map)
+        val teleport = MapTeleport(runtime, input, MiniMapLocator(MiniMapLayout(size, IntRect(0, 0, 100, 100))),
+            1920, 1080, listOf(target, target.copy(id = 2, x = 1200.0)), this, log = {}, sceneMap = map)
         // 定位由 positionProbe 提供，裁剪区置于帧外以跳过未标定的视角转动。
         val routeVision = object : PathingVision by UnavailablePathingVision {
-            override fun isInMainUi(frame: Mat) = true
+            override fun isInMainUi(frame: Mat) = page == Page.World || page == Page.Both
+            override fun isInBigMap(frame: Mat) = page == Page.Map || page == Page.Both
         }
         return PathExecutor(runtime, input, MiniMapLocator(MiniMapLayout(size, IntRect(-500, 0, 100, 100))),
             PathingSettings(), routeVision, teleport, {}, nowMs = { ms }, map = map,
@@ -178,11 +203,12 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
     override fun isCapturing() = true
     override fun acquireNewer(afterSequence: Long, timeoutMs: Long): CapturedBgrFrame {
         if (taps.lastOrNull() == button) {
-            page = loading.getOrNull(poll++) ?: Page.Map
+            page = loading.getOrNull(poll) ?: loading.lastOrNull() ?: Page.Map
+            poll++
         }
         if (poll != duplicateAt) sequence++
         return CapturedBgrFrame(8, 8, Mat(8, 8, CvType.CV_8UC3), sequence,
-            if (poll == disconnectAt) 8L else 7L, ms)
+            if (sequence >= changeSessionAt || poll == disconnectAt) 8L else 7L, ms)
     }
 
     override fun isOpen(frame: Mat) = page == Page.Map || page == Page.Both
@@ -198,6 +224,7 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
     override fun tap(x: Int, y: Int, durationMs: Long): Boolean {
         taps += x to y
         poll = 0
+        if (x to y == miniMap) page = Page.Map
         return taps.size != failedTap
     }
     private var releaseConfirmed = true
@@ -206,7 +233,7 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
     @Test fun unconfirmedReleasePreventsFinalRequest() {
         releaseConfirmed = false
         assertThrows(com.bettergi.pocket.pathing.input.TouchReleaseException::class.java) { execute(point, point) }
-        assertEquals(listOf(click), taps)
+        assertEquals(listOf(miniMap, click), taps)
         assertTrue(writes.isEmpty())
     }
     override fun padHold(x: Int, y: Int) = error("unexpected hold")

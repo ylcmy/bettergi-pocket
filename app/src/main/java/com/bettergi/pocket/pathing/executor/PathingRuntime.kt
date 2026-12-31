@@ -1,6 +1,7 @@
 package com.bettergi.pocket.pathing.executor
 
 import com.bettergi.pocket.capture.CapturedBgrFrame
+import com.bettergi.pocket.pathing.model.RouteAbortException
 import java.util.concurrent.CancellationException
 import kotlin.math.min
 
@@ -83,11 +84,16 @@ class PathingRuntime(
     internal fun isLatestFrame(frame: CapturedBgrFrame): Boolean =
         frame.sessionId == lastSessionId && frame.sequence == lastSequence
 
+    /** 要求与上次取帧处于同一采集会话；会话切换直接终止路线，序号未前进或超时返回 null。 */
     internal fun nextFrameInSession(timeoutMs: Long): CapturedBgrFrame? {
         val session = lastSessionId
         val sequence = lastSequence
         val frame = nextFrame(timeoutMs) ?: return null
-        if ((session != null && frame.sessionId != session) || frame.sequence <= sequence) {
+        if (session != null && frame.sessionId != session) {
+            frame.bgr.release()
+            throw RouteAbortException("屏幕共享会话已变更，地图追踪已终止。")
+        }
+        if (frame.sequence <= sequence) {
             frame.bgr.release()
             return null
         }
