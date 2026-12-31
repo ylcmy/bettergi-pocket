@@ -33,6 +33,30 @@ import java.util.concurrent.CancellationException
 import kotlin.math.abs
 import org.opencv.core.Mat
 
+internal class GroundHistory {
+    private var session: Long? = null
+    private var sequence = 0L
+    private var previousGround = false
+
+    fun invalidate() {
+        previousGround = false
+    }
+
+    fun observe(frame: CapturedBgrFrame, vision: PathingVision): Boolean {
+        if (frame.sessionId != session) {
+            session = frame.sessionId
+            sequence = 0L
+            invalidate()
+        }
+        if (frame.sequence <= sequence) return false
+        sequence = frame.sequence
+        val ground = vision.motionAvailable && vision.motionStatus(frame.bgr) == MotionStatus.Ground
+        val confirmed = previousGround && ground
+        previousGround = ground
+        return confirmed
+    }
+}
+
 /**
  * 路线主循环。早期删除项（切队、回血、赶路、月卡、结束条件）不再进入循环；现已恢复队伍内切人和生存位战技。
  * 来源：BGI `PathExecutor`。
@@ -225,7 +249,7 @@ class PathExecutor(
     }
 
     private fun guardedTurn(waypoint: WaypointForTrack): Float? {
-        val guarded = nextGuardedFrame()
+        val guarded = routeGuard.nextGuardedFrame()
         val miniMap = locator.extract(guarded.frame.bgr)
         try {
             if (guarded.yielded) previousPosition = null
@@ -280,11 +304,9 @@ class PathExecutor(
         var alignmentFrames = 0
         var walkPrepared = false
         var reviewed: GuardedFrame? = null
-        var motionSession: Long? = null
-        var motionSequence = 0L
-        var previousGround = false
+        val groundHistory = GroundHistory()
         fun resetAfterYield() {
-            previousGround = false
+            groundHistory.invalidate()
             previousPosition = null
             history.clear()
             lastRecord = nowMs()
@@ -302,27 +324,15 @@ class PathExecutor(
             position = Point2f.DEFAULT
         }
         while (true) {
-            val guarded = reviewed ?: nextGuardedFrame()
+            val guarded = reviewed ?: routeGuard.nextGuardedFrame()
             reviewed = null
             val screen = guarded.frame
             val miniMap = locator.extract(screen.bgr)
             try {
                 runtime.delay(0)
                 if (guarded.yielded) resetAfterYield()
-                var confirmedGround = false
-                if (runtime.review != null && waypoint.moveMode == MoveMode.Walk) {
-                    if (screen.sessionId != motionSession) {
-                        motionSession = screen.sessionId
-                        motionSequence = 0L
-                        previousGround = false
-                    }
-                    if (screen.sequence > motionSequence) {
-                        motionSequence = screen.sequence
-                        val ground = vision.motionAvailable && vision.motionStatus(screen.bgr) == MotionStatus.Ground
-                        confirmedGround = previousGround && ground
-                        previousGround = ground
-                    }
-                }
+                val confirmedGround = runtime.review != null && waypoint.moveMode == MoveMode.Walk &&
+                    groundHistory.observe(screen, vision)
                 if (!walkPrepared) {
                     var yielded = false
                     if (waypoint.moveMode !in listOf(MoveMode.Fly, MoveMode.Climb, MoveMode.Swim)) {
@@ -340,7 +350,7 @@ class PathExecutor(
                     ?: positionAndTime(screen, miniMap, waypoint)
                 position = sample.point
                 extraMs = sample.extraMs
-                if (!sample.reliable) previousGround = false
+                if (!sample.reliable) groundHistory.invalidate()
                 if (guarded.yielded && position.isDefault) {
                     throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
                 }
@@ -414,7 +424,7 @@ class PathExecutor(
                             lastSprintAt = nowMs()
                             offAngleFrames = 0
                             offAngleSince = 0L
-                            previousGround = false
+                            groundHistory.invalidate()
                             position = recoveryPosition(waypoint)
                             if (position.isDefault) throw RetryException("回退后定位失败，停止当前行走")
                             stablePosition = position
@@ -516,7 +526,7 @@ class PathExecutor(
                 }
             } finally {
                 // 切人或续盾即使未执行成功，也可能已取走未判断运动状态的新帧。
-                if (!runtime.isLatestFrame(screen)) previousGround = false
+                if (!runtime.isLatestFrame(screen)) groundHistory.invalidate()
                 miniMap?.release()
                 screen.bgr.release()
             }
@@ -534,7 +544,7 @@ class PathExecutor(
                 log("卡死回退超时，停止移动")
                 return false
             }
-            val guarded = nextGuardedFrame()
+            val guarded = routeGuard.nextGuardedFrame()
             val miniMap = locator.extract(guarded.frame.bgr)
             var ready = false
             try {
@@ -582,7 +592,7 @@ class PathExecutor(
                     log("精确接近超时")
                     break
                 }
-                val guarded = nextGuardedFrame()
+                val guarded = routeGuard.nextGuardedFrame()
                 val miniMap = locator.extract(guarded.frame.bgr)
                 var move = false
                 try {
@@ -697,12 +707,6 @@ class PathExecutor(
         runtime.delay(300)
     }
 
-    private fun nextGuardedFrame(): GuardedFrame {
-        val frame = runtime.nextFrame(LocationReport.FRESH_FRAME_TIMEOUT_MS)
-            ?: throw RouteAbortException("取帧失败，地图追踪已终止。")
-        return routeGuard.guard(frame)
-    }
-
     private fun <T> withWaypointWorld(waypoint: WaypointForTrack, block: () -> T): T {
         val guarded = checkWaypointWorld(waypoint)
         return try {
@@ -713,7 +717,7 @@ class PathExecutor(
     }
 
     private fun checkWaypointWorld(waypoint: WaypointForTrack): GuardedFrame {
-        val guarded = nextGuardedFrame()
+        val guarded = routeGuard.nextGuardedFrame()
         if (!guarded.yielded) return guarded
         try {
             val miniMap = locator.extract(guarded.frame.bgr)
@@ -812,7 +816,6 @@ class PathExecutor(
                         log("地图中心点识别失败！")
                     }
                     teleport.closeMap()
-                    waitForMainUi()
                     extra = (nowMs() - started).toInt()
                     log("未识别到具体路径，打开地图计算中心点(${format(position.x.toDouble())}, ${format(position.y.toDouble())})")
                 }
@@ -825,7 +828,7 @@ class PathExecutor(
 
     /** 卡死脱困用的原始定位，不走识别失败兜底（BGI `TrapEscaper` 直接调 `Navigation.GetPosition`）。 */
     private fun recoveryPosition(waypoint: WaypointForTrack): Point2f {
-        val guarded = nextGuardedFrame()
+        val guarded = routeGuard.nextGuardedFrame()
         val miniMap = locator.extract(guarded.frame.bgr)
         return try {
             if (guarded.yielded) previousPosition = null
@@ -862,19 +865,6 @@ class PathExecutor(
             vision.gadgetCooldownSeconds(guarded.frame.bgr)
         } finally {
             guarded.frame.bgr.release()
-        }
-    }
-
-    private fun waitForMainUi() {
-        runtime.delay(200)
-        repeat(10) {
-            val frame = runtime.nextFrame(LocationReport.FRESH_FRAME_TIMEOUT_MS) ?: return
-            try {
-                if (vision.isInMainUi(frame.bgr)) return
-            } finally {
-                frame.bgr.release()
-            }
-            runtime.delay(200)
         }
     }
 

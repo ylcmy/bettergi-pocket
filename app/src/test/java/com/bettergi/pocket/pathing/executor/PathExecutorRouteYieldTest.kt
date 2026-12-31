@@ -25,8 +25,13 @@ import com.bettergi.pocket.pathing.model.Waypoint
 import com.bettergi.pocket.pathing.model.WaypointForTrack
 import com.bettergi.pocket.pathing.model.WaypointKind
 import com.bettergi.pocket.pathing.settings.PathingSettings
+import com.bettergi.pocket.pathing.tp.BigMapUi
+import com.bettergi.pocket.pathing.tp.MapTeleport
+import com.bettergi.pocket.pathing.tp.PathingTeleport
 import com.bettergi.pocket.pathing.tp.UnimplementedTeleport
 import com.bettergi.pocket.pathing.vision.MotionEvidence
+import com.bettergi.pocket.pathing.vision.AnomalyCloseKind
+import com.bettergi.pocket.pathing.vision.AnomalyCloseTarget
 import com.bettergi.pocket.pathing.vision.MotionStatus
 import com.bettergi.pocket.pathing.vision.PathingVision
 import com.bettergi.pocket.pathing.vision.UnavailablePathingVision
@@ -48,6 +53,21 @@ import org.opencv.core.CvType
 import org.opencv.core.Mat
 
 class PathExecutorRouteYieldTest {
+    @Test
+    fun `stop while reading dialogue option revokes without tapping`() {
+        lateinit var h: Harness
+        val vision = object : PathingVision by UnavailablePathingVision {
+            override fun inDialogue(frame: Mat) = true
+            override fun lastDialogueOption(frame: Mat): Pair<Int, Int> {
+                h.runtime.cancel("断链")
+                return 7 to 8
+            }
+        }
+        h = Harness(List(2) { FrameState(mainUi = false) }, overrideVision = vision)
+        assertThrows(CancellationException::class.java) { h.executor.execute(h.route) }
+        assertEquals(listOf("revoke", "reopen", "revoke"), h.events.filterNot { it == "releaseAllAndWait" })
+    }
+
     @Test
     fun `dialogue releases route input before options and relocates from a new frame`() {
         val harness = Harness(
@@ -106,11 +126,25 @@ class PathExecutorRouteYieldTest {
     }
 
     @Test
-    fun `route pickup runs with unavailable recognizers and no realtime pick switch`() {
+    fun `missing HUD templates abort before any route action`() {
+        val h = Harness(List(12) { FrameState(atTarget = true) }, overrideVision = UnavailablePathingVision)
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertEquals(listOf("revoke"), h.events.filterNot { it == "releaseAllAndWait" })
+    }
+
+    @Test
+    fun `first guarded frame rejects a replacement capture session before route input`() {
+        val h = Harness(listOf(FrameState()) + List(15) { FrameState(session = 2, atTarget = true) })
+        h.runtime.nextFrame(500)!!.bgr.release()
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertEquals(listOf("revoke"), h.events.filterNot { it == "releaseAllAndWait" })
+    }
+
+    @Test
+    fun `route pickup runs on confirmed main UI without realtime pick switch`() {
         val harness = Harness(
             listOf(FrameState(mainUi = true), FrameState(mainUi = true, atTarget = true)) +
                 List(10) { FrameState(mainUi = true, atTarget = true) },
-            overrideVision = UnavailablePathingVision,
         )
 
         val result = harness.executor.execute(harness.route)
@@ -120,10 +154,126 @@ class PathExecutorRouteYieldTest {
     }
 
     @Test
-    fun `close target wins over dialogue and relocates from the next frame`() {
+    fun `map recognition closes the region list then the map before resuming`() {
+        val map = FrameState(bigMap = true, mainUi = false, mapClose = 31 to 32)
+        val list = map.copy(region = true, mapClose = 21 to 22)
+        val h = Harness(
+            listOf(FrameState(lost = true), map, list, list, map, map) +
+                List(18) { FrameState(atTarget = true) },
+            mapRecognition = true,
+        )
+        val result = h.executor.execute(h.route)
+        assertTrue(h.events.toString() + result.errorMessage, result.isSuccess)
+        assertEquals(listOf("tap:21:22", "tap:31:32"), h.events.filter { it.startsWith("tap:") }.take(2))
+        assertFalse("revoke" in h.events)
+    }
+
+    @Test
+    fun `failed map close revokes input without retry or next segment`() {
+        val map = FrameState(bigMap = true, mainUi = false, mapClose = 31 to 32)
+        val world = FrameState(atTarget = true)
+        for ((confirmation, tapOk) in listOf(
+            listOf(world) to false,
+            listOf(world.copy(session = 2)) to true,
+            listOf(world.copy(sequence = 3)) to true,
+            List(10) { map } to true,
+            emptyList<FrameState>() to true,
+        )) {
+            val h = Harness(listOf(FrameState(lost = true), map, map) + confirmation, mapRecognition = true)
+            h.touch.tapResult = tapOk
+            val next = h.route.waypoints.single().copy(kind = WaypointKind.Teleport)
+            assertTrue(h.executor.execute(h.route.copy(waypoints = h.route.waypoints + next)).abortBatch)
+            assertEquals(listOf("tap:31:32", "revoke"),
+                h.events.filterNot { it == "releaseAllAndWait" || it.startsWith("locate:") })
+        }
+    }
+
+    @Test
+    fun `disconnect during map recognition bypasses periodic stop interval`() {
+        val map = FrameState(bigMap = true, mainUi = false, mapClose = 31 to 32)
+        val h = Harness(listOf(FrameState(lost = true), map, map), mapRecognition = true)
+        h.onMapControl = { h.stopReason = "断链" }
+        assertThrows(CancellationException::class.java) { h.executor.execute(h.route) }
+        assertTrue("revoke" in h.events)
+        assertFalse(h.events.any { it.startsWith("tap:") })
+    }
+
+    @Test
+    fun `stop during map recognition cancels before tapping and requires confirmed release`() {
+        val map = FrameState(bigMap = true, mainUi = false, mapClose = 31 to 32)
+        for (released in listOf(true, false)) {
+            val h = Harness(listOf(FrameState(lost = true), map, map), mapRecognition = true)
+            h.onMapControl = { h.runtime.cancel("断链") }
+            h.touch.revokeResult = released
+            val error = assertThrows(CancellationException::class.java) { h.executor.execute(h.route) }
+            assertEquals(released, error !is TouchReleaseException)
+            assertTrue("revoke" in h.events)
+            assertFalse(h.events.any { it.startsWith("tap:") || it.startsWith("pad") || it == "reopen" })
+        }
+    }
+
+    @Test
+    fun `route close cannot outlive cancellation permit loss or capture session`() {
+        val states = listOf(FrameState(mainUi = false, close = 7 to 8)) +
+            List(15) { FrameState(session = 2, atTarget = true) }
+        val stopped = Harness(states)
+        stopped.touch.onRevoke = { stopped.runtime.cancel() }
+        assertThrows(CancellationException::class.java) { stopped.executor.execute(stopped.route) }
+        assertFalse(stopped.events.any { it == "reopen" || it.startsWith("tap:") })
+
+        val denied = Harness(states)
+        denied.touch.reopenResult = false
+        assertTrue(denied.executor.execute(denied.route).abortBatch)
+        assertFalse(denied.events.any { it.startsWith("tap:") })
+
+        for (tapOk in listOf(false, true)) {
+            val h = Harness(states)
+            h.touch.tapResult = tapOk
+            assertTrue(h.executor.execute(h.route).abortBatch)
+            assertEquals(listOf("revoke", "reopen", "tap:7:8", "revoke"),
+                h.events.filterNot { it == "releaseAllAndWait" })
+        }
+    }
+
+    @Test
+    fun `a similar close icon on the main UI never yields or taps close`() {
+        val h = Harness(List(15) { FrameState(close = 7 to 8, atTarget = true) })
+        val result = h.executor.execute(h.route)
+        assertTrue(result.errorMessage, result.isSuccess)
+        assertFalse(h.events.any { it == "revoke" || it == "tap:7:8" })
+    }
+
+    @Test
+    fun `only a calibrated control matching the page can close it`() {
+        val cooking = FrameState(mainUi = false, kind = AnomalyCloseKind.Cooking, close = 7 to 8)
+        for (state in listOf(
+            cooking, cooking.copy(cooking = true, close = null),
+            cooking.copy(cooking = true, kind = AnomalyCloseKind.Back),
+            cooking.copy(kind = AnomalyCloseKind.Close, dialogue = true),
+            cooking.copy(kind = AnomalyCloseKind.Back, dialogue = true),
+            cooking.copy(cooking = true, bigMap = true),
+            FrameState(mainUi = false),
+        )) {
+            val h = Harness(listOf(state) + List(25) { FrameState(atTarget = true) })
+            val next = h.route.waypoints.single().copy(kind = WaypointKind.Teleport)
+            val route = h.route.copy(waypoints = h.route.waypoints + next)
+            if (state.dialogue) {
+                assertTrue(h.executor.execute(h.route).isSuccess)
+            } else {
+                assertTrue(state.toString(), h.executor.execute(route).abortBatch)
+                assertFalse("reopen" in h.events)
+            }
+            assertTrue("revoke" in h.events)
+            assertFalse(h.events.any { it == "tap:7:8" || it.startsWith("pad") })
+        }
+    }
+
+    @Test
+    fun `cooking close target wins over dialogue and relocates from the next frame`() {
         val harness = Harness(
             listOf(
-                FrameState(close = 7 to 8, dialogue = true, option = 5 to 6, mainUi = true),
+                FrameState(close = 7 to 8, kind = AnomalyCloseKind.Cooking, cooking = true,
+                    dialogue = true, option = 5 to 6, mainUi = false),
                 FrameState(mainUi = true, atTarget = true),
             ) + List(10) { FrameState(mainUi = true, atTarget = true) },
         )
@@ -146,7 +296,7 @@ class PathExecutorRouteYieldTest {
 
     @Test
     fun `persistent close screen with no progress aborts after one attempt`() {
-        val harness = Harness(List(10) { FrameState(close = 7 to 8, mainUi = true) })
+        val harness = Harness(List(10) { FrameState(close = 7 to 8, mainUi = false) })
 
         val result = harness.executor.execute(harness.route)
 
@@ -159,7 +309,7 @@ class PathExecutorRouteYieldTest {
     @Test
     fun `changing close targets remain bounded`() {
         val harness = Harness(
-            listOf(7 to 8, 9 to 10, 11 to 12, 13 to 14).map { FrameState(close = it, mainUi = true) },
+            listOf(7 to 8, 9 to 10, 11 to 12, 13 to 14).map { FrameState(close = it, mainUi = false) },
         )
 
         val result = harness.executor.execute(harness.route)
@@ -295,6 +445,19 @@ class PathExecutorRouteYieldTest {
     fun `only consecutive fresh ground in one capture session authorizes review`() {
         val frames = listOf(FrameState(), FrameState(sequence = 1), FrameState(sequence = 2),
             FrameState(sequence = 3, motion = MotionStatus.Unknown))
+        val source = ScriptedFrames(frames) { 0L }
+        val vision = ScriptVision(source)
+        val history = GroundHistory()
+        val confirmations = frames.map {
+            val frame = requireNotNull(source.acquireNewer(0, 0))
+            try {
+                history.observe(frame, vision)
+            } finally {
+                frame.bgr.release()
+            }
+        }
+        assertEquals(listOf(false, false, true, false), confirmations)
+
         fun canResume(prefix: List<FrameState>): Boolean {
             val h = Harness(prefix + List(15) { FrameState(atTarget = true) },
                 review = true, unknownAt = prefix.size)
@@ -302,7 +465,11 @@ class PathExecutorRouteYieldTest {
             assertEquals(result.isSuccess, "reopen" in h.events)
             return result.isSuccess
         }
-        assertEquals(listOf(false, false, true, false), (1..4).map { canResume(frames.take(it)) })
+        // 路线取帧层遇到旧帧立即终止，不能继续派发输入来等下一张。
+        assertFalse(canResume(frames.take(2)))
+        assertFalse(canResume(frames.take(3)))
+        assertTrue(canResume(listOf(frames[0], frames[2])))
+        assertFalse(canResume(listOf(frames[0], frames[2], frames[3])))
         assertFalse(canResume(listOf(FrameState(sequence = 2), FrameState(sequence = 1))))
         assertFalse(canResume(listOf(FrameState(session = 2), FrameState())))
     }
@@ -310,6 +477,7 @@ class PathExecutorRouteYieldTest {
     @Test
     fun `unavailable motion permits walking but cannot authorize review even with a ground reading`() {
         val unavailable = object : PathingVision by UnavailablePathingVision {
+            override fun isInMainUi(frame: Mat) = true
             override fun motionStatus(frame: Mat) = MotionStatus.Ground
         }
         val states = List(15) { FrameState(atTarget = it >= 3) }
@@ -431,7 +599,7 @@ class PathExecutorRouteYieldTest {
             FrameState(sequence = 3), FrameState(session = 2), FrameState(arrival = 10200),
             FrameState(arrival = 30000), FrameState(motion = MotionStatus.Unknown),
             FrameState(motion = MotionStatus.Fly), FrameState(lost = true),
-            FrameState(close = 1 to 2), FrameState(dialogue = true),
+            FrameState(close = 1 to 2, mainUi = false), FrameState(dialogue = true),
         )
         for (bad in badFrames) {
             val h = Harness(List(3) { FrameState() } + bad + List(15) { FrameState(atTarget = true) }, review = true)
@@ -502,7 +670,11 @@ class PathExecutorRouteYieldTest {
         val second: MotionStatus? = null,
         val transition: Boolean = false,
         val bigMap: Boolean = false,
+        val region: Boolean = false,
+        val mapClose: Pair<Int, Int>? = null,
         val close: Pair<Int, Int>? = null,
+        val kind: AnomalyCloseKind = AnomalyCloseKind.Close,
+        val cooking: Boolean = false,
         val dialogue: Boolean = false,
         val option: Pair<Int, Int>? = null,
         val mainUi: Boolean = true,
@@ -539,7 +711,10 @@ class PathExecutorRouteYieldTest {
         }
         override fun isInMainUi(frame: Mat): Boolean = frames.state(frame).mainUi
         override fun isInBigMap(frame: Mat): Boolean = frames.state(frame).bigMap
-        override fun closeButton(frame: Mat): Pair<Int, Int>? = frames.state(frame).close
+        override fun calibratedCloseControl(frame: Mat) = frames.state(frame).close?.let {
+            AnomalyCloseTarget(frames.state(frame).kind, it.first, it.second, 0.95)
+        }
+        override fun isCookingPage(frame: Mat) = frames.state(frame).cooking
         override fun inDialogue(frame: Mat): Boolean = frames.state(frame).dialogue
         override fun lastDialogueOption(frame: Mat): Pair<Int, Int>? = frames.state(frame).option
         override fun zhongliSkillVisible(frame: Mat): Boolean = false
@@ -547,6 +722,8 @@ class PathExecutorRouteYieldTest {
     }
 
     private class RecordingTouchClient(private val events: MutableList<String>) : TouchClient {
+        var tapResult = true
+        var onRevoke = {}
         var revokeResult = true
         var releaseResult = true
         var reopenResult = true
@@ -555,7 +732,7 @@ class PathExecutorRouteYieldTest {
         override fun padRelease(): Boolean = record("padRelease")
         override fun buttonDown(id: String, x: Int, y: Int): Boolean = record("buttonDown:$id")
         override fun buttonUp(id: String): Boolean = record("buttonUp:$id")
-        override fun tap(x: Int, y: Int, durationMs: Long): Boolean = record("tap:$x:$y")
+        override fun tap(x: Int, y: Int, durationMs: Long): Boolean = record("tap:$x:$y", tapResult)
         override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean = record("swipe")
         override fun dragBegin(x: Int, y: Int): Boolean = record("dragBegin")
         override fun dragStep(x: Int, y: Int, durationMs: Long): Boolean = record("dragStep")
@@ -564,6 +741,7 @@ class PathExecutorRouteYieldTest {
         override fun releaseAllAndWait(timeoutMs: Long): Boolean = record("releaseAllAndWait", releaseResult)
         override fun revokePermitAndRelease(timeoutMs: Long): Boolean {
             events += "revoke"
+            onRevoke()
             if (!revokeResult) return false
             return releaseAllAndWait(timeoutMs)
         }
@@ -588,6 +766,7 @@ class PathExecutorRouteYieldTest {
         mode: MoveMode = MoveMode.Walk,
         guardian: String? = null,
         walker: String? = null,
+        mapRecognition: Boolean = false,
     ) {
         val events = ArrayList<String>()
         private val frames = ScriptedFrames(states) {
@@ -602,6 +781,8 @@ class PathExecutorRouteYieldTest {
         fun nowMs() = nowNs / 1_000_000L
         var connection = "connection"
         var client = "com.miHoYo.Yuanshen"
+        var onMapControl = {}
+        var stopReason: String? = null
         var onForeground = {}
         var onSleep = {}
         var onLocate: (Int) -> Unit = {}
@@ -610,6 +791,7 @@ class PathExecutorRouteYieldTest {
             frames = frames,
             sleep = { ms -> advance(ms); onSleep() },
             nanoTime = { nowNs },
+            stopCheck = { stopReason },
             review = if (!review) null else ForegroundReview("com.miHoYo.Yuanshen", "connection", { nowNs / 1_000_000 }) {
                 onForeground()
                 val unknown = !eventOnly && events.count { it == "padHold" } >= unknownAt && "revoke" !in events
@@ -637,7 +819,8 @@ class PathExecutorRouteYieldTest {
             action = null,
             actionCode = null,
             actionParams = null,
-            misidentification = Misidentification(),
+            misidentification = if (mapRecognition) Misidentification(handlingMode = "mapRecognition")
+                else Misidentification(),
         )
         val route = PathingRoute("yield", "Teyvat", null, null, listOf(waypoint))
         private var firstSnapshot = true
@@ -656,7 +839,17 @@ class PathExecutorRouteYieldTest {
             locator = MiniMapLocator(MiniMapLayout(IntSize(100, 100), IntRect(50, 100, 100, 100))),
             settings = PathingSettings(),
             vision = vision,
-            teleport = UnimplementedTeleport,
+            teleport = if (!mapRecognition) UnimplementedTeleport else object : PathingTeleport by MapTeleport(
+                runtime, input, null, 100, 100, emptyList(),
+                object : BigMapUi {
+                    override fun isOpen(frame: Mat) = frames.state(frame).bigMap
+                    override fun isRegionPanelOpen(frame: Mat) = frames.state(frame).region
+                    override fun mapCloseButton(frame: Mat) = frames.state(frame).mapClose.also { onMapControl() }
+                    override fun isWorldUi(frame: Mat) = frames.state(frame).mainUi && !isOpen(frame)
+                }, log = {},
+            ) {
+                override fun positionFromBigMap(mapName: String): Point2f? = null
+            },
             log = {},
             nowMs = { nowNs / 1_000_000L },
             map = map,

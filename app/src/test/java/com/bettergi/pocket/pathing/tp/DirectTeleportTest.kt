@@ -12,6 +12,7 @@ import com.bettergi.pocket.pathing.minimap.MiniMapLayout
 import com.bettergi.pocket.pathing.minimap.MiniMapLocator
 import com.bettergi.pocket.pathing.model.*
 import com.bettergi.pocket.pathing.settings.PathingSettings
+import com.bettergi.pocket.pathing.vision.PathingVision
 import com.bettergi.pocket.pathing.vision.UnavailablePathingVision
 import com.bettergi.pocket.recognition.IntRect
 import com.bettergi.pocket.recognition.IntSize
@@ -159,8 +160,11 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
         val teleport = MapTeleport(runtime, input, null, 1920, 1080,
             listOf(target, target.copy(id = 2, x = 1200.0)), this, log = {}, sceneMap = map)
         // 定位由 positionProbe 提供，裁剪区置于帧外以跳过未标定的视角转动。
+        val routeVision = object : PathingVision by UnavailablePathingVision {
+            override fun isInMainUi(frame: Mat) = true
+        }
         return PathExecutor(runtime, input, MiniMapLocator(MiniMapLayout(size, IntRect(-500, 0, 100, 100))),
-            PathingSettings(), UnavailablePathingVision, teleport, {}, nowMs = { ms }, map = map,
+            PathingSettings(), routeVision, teleport, {}, nowMs = { ms }, map = map,
             positionProbe = { _, waypoint ->
                 if (writes.size == 1) {
                     ms += 240001
@@ -183,7 +187,7 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
 
     override fun isOpen(frame: Mat) = page == Page.Map || page == Page.Both
     override fun isWorldUi(frame: Mat) = page == Page.World || page == Page.Both
-    override fun closeButton(frame: Mat) = null
+    override fun mapCloseButton(frame: Mat) = null
     override fun zoomLevel(frame: Mat) = 2.0
     override fun observedIcons(frame: Mat) = listOf(MapIcon(960.0, 544.0, setOf("waypoint")))
     override fun teleportButton(frame: Mat): Pair<Int, Int> {

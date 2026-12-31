@@ -9,6 +9,7 @@ import com.bettergi.pocket.pathing.input.TouchClient
 import com.bettergi.pocket.pathing.model.HandledException
 import com.bettergi.pocket.pathing.model.PathAction
 import com.bettergi.pocket.pathing.settings.PathingSettings
+import com.bettergi.pocket.pathing.vision.PathingVision
 import com.bettergi.pocket.pathing.vision.UnavailablePathingVision
 import com.bettergi.pocket.recognition.IntRect
 import com.bettergi.pocket.recognition.IntSize
@@ -217,6 +218,9 @@ class PathingPartyTest {
         val events = ArrayList<String>()
         val logs = ArrayList<String>()
         private val visible get() = team.filter { it.name != active }
+        private val vision = object : PathingVision by UnavailablePathingVision {
+            override fun isInMainUi(frame: Mat) = true
+        }
         private val source = object : PathingFrameSource {
             override fun isCapturing() = true
             override fun acquireNewer(afterSequence: Long, timeoutMs: Long) =
@@ -229,7 +233,7 @@ class PathingPartyTest {
                 buttons = mapOf(GameButton.Attack to ControlPoint(300, 300), GameButton.Skill to ControlPoint(400, 400)))
             return PathingParty(runtime, GameInput(layout, 500, 500, this), PartyRecognizer {
                 PartySnapshot(visible.mapIndexed { index, avatar -> VisibleAvatar(avatar, IntRect(10, index * 30, 10, 10), 1f) })
-            }, settings, UnavailablePathingVision, { logs += it }, { time })
+            }, settings, vision, { logs += it }, { time })
         }
         override fun tap(x: Int, y: Int, durationMs: Long): Boolean {
             when {

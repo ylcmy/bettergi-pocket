@@ -83,6 +83,17 @@ class PathingRuntime(
     internal fun isLatestFrame(frame: CapturedBgrFrame): Boolean =
         frame.sessionId == lastSessionId && frame.sequence == lastSequence
 
+    internal fun nextFrameInSession(timeoutMs: Long): CapturedBgrFrame? {
+        val session = lastSessionId
+        val sequence = lastSequence
+        val frame = nextFrame(timeoutMs) ?: return null
+        if ((session != null && frame.sessionId != session) || frame.sequence <= sequence) {
+            frame.bgr.release()
+            return null
+        }
+        return frame
+    }
+
     /** 耗时识别后、提交操作前立即复核，不等周期轮询。 */
     fun checkActive() {
         stopCheckedOnce = false

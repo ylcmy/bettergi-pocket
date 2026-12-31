@@ -479,7 +479,8 @@ class TriggerForegroundService : Service() {
                 .put("geometry", geometry.toString())
                 .put("mainUi", hud.isInMainUi(frame.bgr))
                 .put("bigMap", hud.isInBigMap(frame.bgr))
-                .put("closeButton", hud.closeButton(frame.bgr).toString())
+                .put("mapCloseButton", hud.mapCloseButton(frame.bgr).toString())
+                .put("anomalyCloseTarget", hud.anomalyCloseTarget(frame.bgr).toString())
                 .put("zoom", hud.zoomLevel(frame.bgr))
                 .put("miniMap", layout.miniMap?.let {
                     com.bettergi.pocket.pathing.minimap.MiniMapLocator(it).nativeRect(frame.width, frame.height)
