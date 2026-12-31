@@ -34,7 +34,14 @@ internal class RouteYieldGuard(
     private val input: GameInput,
     private val vision: PathingVision,
     private val log: (String) -> Unit,
+    private val nowMs: () -> Long,
 ) {
+    private var segmentCloseRequests = 0
+
+    fun beginSegment() {
+        segmentCloseRequests = 0
+    }
+
     fun observe(frame: Mat): RouteObservation {
         if (vision.isInBigMap(frame)) return RouteObservation(RouteScene.Protection, bigMap = true)
         val close = vision.anomalyCloseTarget(frame)
@@ -50,7 +57,7 @@ internal class RouteYieldGuard(
         var current = revokeOnFailure { nextFrame("路线执行时") }
         var yielded = false
         var closeAttempts = 0
-        var lastClosePoint: Pair<Int, Int>? = null
+        var lastClose: AnomalyCloseTarget? = null
         while (true) {
             val observation = observe(current.bgr)
             when (observation.scene) {
@@ -64,24 +71,25 @@ internal class RouteYieldGuard(
                     if (observation.bigMap || observation.closeTarget == null) {
                         throw RouteAbortException("当前为大地图或受保护界面，地图追踪已终止。")
                     }
-                    val close = observation.closeTarget
-                    val point = close.x to close.y
-                    if (point == lastClosePoint || closeAttempts >= MAX_CLOSE_ATTEMPTS) {
+                    if (segmentCloseRequests >= MAX_SEGMENT_REQUESTS || closeAttempts >= MAX_CLOSE_ATTEMPTS ||
+                        lastClose?.sameRegion(observation.closeTarget) == true
+                    ) {
                         throw RouteAbortException("异常界面未关闭，地图追踪已终止。")
                     }
+                    val close = confirmTarget(observation.closeTarget, lastClose)
                     closeAttempts++
-                    lastClosePoint = point
+                    lastClose = close
                     yielded = true
                     log("检测到异常界面，已释放路线输入，点击关闭")
                     current = withReopenedPermit {
                         runtime.checkActive()
+                        segmentCloseRequests++
                         val tapped = input.tapNative(close.x, close.y)
                         if (!tapped.succeeded) {
                             throw RouteAbortException("关闭异常界面失败，地图追踪已终止。")
                         }
                         input.releaseAll()
-                        runtime.delay(1000)
-                        nextFrame("异常界面处理后")
+                        afterClose()
                     }
                 }
                 RouteScene.Dialogue -> {
@@ -102,6 +110,50 @@ internal class RouteYieldGuard(
             }
         }
     }
+
+    private fun afterClose(): CapturedBgrFrame {
+        val settledAt = nowMs() + SETTLE_MS
+        val deadline = settledAt + VERIFY_MS
+        runtime.delay(SETTLE_MS)
+        while (true) {
+            runtime.checkActive()
+            val remaining = deadline - nowMs()
+            if (remaining <= 0) break
+            val frame = runtime.nextFrameInSession(remaining) ?: break
+            val now = nowMs()
+            if (now <= deadline && frame.arrivalElapsedMs in settledAt..now) return frame
+            frame.bgr.release()
+            if (now >= deadline) break
+            runtime.delay(minOf(LocationReport.FRAME_INTERVAL_MS, deadline - now))
+        }
+        throw RouteAbortException("异常界面关闭后核验超时，地图追踪已终止。")
+    }
+
+    private fun confirmTarget(expected: AnomalyCloseTarget, previous: AnomalyCloseTarget?): AnomalyCloseTarget {
+        val releasedAt = nowMs()
+        fun readTarget(earliest: Long): Pair<AnomalyCloseTarget, Long> {
+            val frame = nextFrame("确认异常界面时")
+            try {
+                val target = observe(frame.bgr).closeTarget
+                if (frame.arrivalElapsedMs !in earliest..nowMs() || target == null ||
+                    !expected.sameRegion(target) || previous?.sameRegion(target) == true
+                ) {
+                    throw RouteAbortException("异常关闭目标无法确认，地图追踪已终止。")
+                }
+                return target to frame.arrivalElapsedMs
+            } finally {
+                frame.bgr.release()
+            }
+        }
+        val (first, arrival) = readTarget(releasedAt + 1)
+        runtime.delay(CONFIRM_MS)
+        val (second) = readTarget(arrival + CONFIRM_MS)
+        if (!first.sameRegion(second)) throw RouteAbortException("异常关闭目标不稳定，地图追踪已终止。")
+        return second
+    }
+
+    private fun AnomalyCloseTarget.sameRegion(other: AnomalyCloseTarget) =
+        kind == other.kind && kotlin.math.abs(x - other.x) <= REGION_PX && kotlin.math.abs(y - other.y) <= REGION_PX
 
     private fun autoSkip(): CapturedBgrFrame {
         var missed = 0
@@ -161,6 +213,12 @@ internal class RouteYieldGuard(
         }
 
     private companion object {
+        // 待手机样本标定，生产识别默认关闭。
+        const val REGION_PX = 16
+        const val CONFIRM_MS = 200L
+        const val SETTLE_MS = 500L
+        const val VERIFY_MS = 1500L
         const val MAX_CLOSE_ATTEMPTS = 2
+        const val MAX_SEGMENT_REQUESTS = 3
     }
 }
