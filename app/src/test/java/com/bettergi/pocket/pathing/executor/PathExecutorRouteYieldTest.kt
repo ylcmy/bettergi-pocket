@@ -20,6 +20,7 @@ import com.bettergi.pocket.pathing.minimap.MiniMapLayout
 import com.bettergi.pocket.pathing.minimap.MiniMapLocator
 import com.bettergi.pocket.pathing.model.Misidentification
 import com.bettergi.pocket.pathing.model.MoveMode
+import com.bettergi.pocket.pathing.model.PathAction
 import com.bettergi.pocket.pathing.model.PathingRoute
 import com.bettergi.pocket.pathing.model.Waypoint
 import com.bettergi.pocket.pathing.model.WaypointForTrack
@@ -659,6 +660,116 @@ class PathExecutorRouteYieldTest {
         assertEquals(2, h.events.count { it == "padHold" })
     }
 
+    @Test
+    fun `unavailable flight motion skips takeoff and logs skipped plunge`() {
+        val h = Harness(List(24) { FrameState(atTarget = it >= 2) }, mode = MoveMode.Fly,
+            stopFlying = true, params = "500")
+        h.motionAvailable = false
+        assertTrue(h.executor.execute(h.route).isSuccess)
+        assertFalse("tap:80:80" in h.events)
+        assertFalse("tap:70:70" in h.events)
+        assertTrue(h.logs.any { "下落攻击" in it && "跳过" in it })
+    }
+
+    @Test
+    fun `flight requires consecutive ground and permits another jump at 800 but not 799 ms`() {
+        for (other in MotionStatus.entries - MotionStatus.Ground) {
+            for (elapsed in listOf(799L, 800L)) {
+                val h = Harness(List(25) {
+                    FrameState(motion = if (it == 1) other else MotionStatus.Ground, atTarget = it >= 5)
+                }, mode = MoveMode.Fly)
+                var firstJumpAt = 0L
+                h.onLocate = {
+                    if (it == 4) firstJumpAt = h.nowMs()
+                    if (it == 5) h.advance(firstJumpAt + elapsed - h.nowMs())
+                }
+                assertTrue(h.executor.execute(h.route).isSuccess)
+                val expected = if (elapsed == 799L) listOf("locate:4") else listOf("locate:4", "locate:5")
+                assertEquals(expected, h.events.filter {
+                    it.startsWith("locate:") || it == "tap:80:80"
+                }.zipWithNext().filter { it.second == "tap:80:80" }.map { it.first })
+            }
+        }
+    }
+
+    @Test
+    fun `continuous unknown takeoff consumes a retry only beyond three seconds`() {
+        val h = Harness(List(64) { FrameState(motion = MotionStatus.Unknown) }, mode = MoveMode.Fly)
+        val result = h.executor.execute(h.route)
+        assertFalse(result.isSuccess)
+        assertFalse(result.abortBatch)
+        assertEquals(2, h.logs.count { "起跳" in it && "未知" in it })
+        assertEquals(62, h.events.count { it == "padHold" })
+        assertFalse("tap:80:80" in h.events)
+    }
+
+    @Test
+    fun `plunge needs two fly frames then waits for two matching landing frames without jumps`() {
+        for (params in listOf(null, "500")) {
+            for (landing in listOf(MotionStatus.Ground, MotionStatus.Climb, MotionStatus.Swim)) {
+                val motions = listOf(MotionStatus.Fly, MotionStatus.Unknown, MotionStatus.Unknown,
+                    MotionStatus.Climb, MotionStatus.Swim, MotionStatus.Fly, MotionStatus.Fly,
+                    MotionStatus.Fly, MotionStatus.Unknown, landing, landing)
+                val h = Harness(listOf(FrameState(atTarget = true)) + motions.map { FrameState(motion = it) } +
+                    List(20) { FrameState() }, mode = MoveMode.Fly, stopFlying = true, params = params)
+                h.onMotion = { h.events += "motion:$it" }
+                assertTrue(h.executor.execute(h.route).isSuccess)
+                assertFalse("tap:80:80" in h.events)
+                assertEquals(1, h.events.count { it == "tap:70:70" })
+                assertEquals("motion:8", h.events[h.events.indexOf("tap:70:70") - 1])
+                assertEquals("motion:12", h.events.last { it.startsWith("motion:") })
+            }
+        }
+    }
+
+    @Test
+    fun `plunge spends fifteen seconds per attempt in persistent fly or unknown`() {
+        for (motion in listOf(MotionStatus.Fly, MotionStatus.Unknown)) {
+            val h = Harness(List(102) { FrameState(atTarget = true, motion = motion) },
+                mode = MoveMode.Fly, stopFlying = true)
+            val start = h.nowMs()
+            val result = h.executor.execute(h.route)
+            assertFalse(result.isSuccess)
+            assertFalse(result.abortBatch)
+            assertEquals(2, h.logs.count { "下落攻击" in it && "超时" in it })
+            assertEquals(30100L, h.nowMs() - start)
+            assertEquals(if (motion == MotionStatus.Fly) 2 else 0, h.events.count { it == "tap:70:70" })
+        }
+    }
+
+    @Test
+    fun `flight revokes on stop disconnect or denied touch and fails closed on unconfirmed release`() {
+        for (plunge in listOf(false, true)) {
+            for (failure in listOf("stop", "disconnect", "denied", "release", "session")) {
+                val decision = if (plunge) 3 else 2
+                val h = Harness(List(6) {
+                    FrameState(atTarget = plunge, motion = if (plunge) MotionStatus.Fly else MotionStatus.Ground,
+                        session = if (failure == "session" && it + 1 == decision) 2 else 1)
+                }, mode = MoveMode.Fly, stopFlying = plunge)
+                h.onMotion = {
+                    if (it == decision) when (failure) {
+                        "stop" -> h.runtime.cancel()
+                        "disconnect" -> h.stopReason = "断链"
+                        "denied" -> h.touch.tapResult = false
+                        "release" -> {
+                            h.touch.tapResult = false
+                            h.touch.revokeResult = false
+                        }
+                    }
+                }
+                when (failure) {
+                    "stop", "disconnect" -> assertThrows(CancellationException::class.java) { h.executor.execute(h.route) }
+                    "release" -> assertThrows(TouchReleaseException::class.java) { h.executor.execute(h.route) }
+                    else -> assertTrue(h.executor.execute(h.route).abortBatch)
+                }
+                assertEquals(if (failure in listOf("denied", "release")) 1 else 0,
+                    h.events.count { it.startsWith("tap:") })
+                assertTrue("revoke" in h.events)
+                assertTrue(h.events.drop(h.events.indexOf("revoke") + 1).all { it == "releaseAllAndWait" })
+            }
+        }
+    }
+
     private fun groundReviewHarness() = Harness(List(15) { FrameState(atTarget = it >= 3) }, review = true)
 
     private data class FrameState(
@@ -704,7 +815,9 @@ class PathExecutorRouteYieldTest {
 
     private class ScriptVision(private val frames: ScriptedFrames) : PathingVision {
         override var motionAvailable = true
+        var onMotion: (Int) -> Unit = {}
         override fun motionEvidence(frame: Mat): MotionEvidence {
+            onMotion(frame.cols())
             val state = frames.state(frame)
             return MotionEvidence(setOfNotNull(state.motion.takeUnless { it == MotionStatus.Unknown }, state.second),
                 state.transition)
@@ -767,7 +880,10 @@ class PathExecutorRouteYieldTest {
         guardian: String? = null,
         walker: String? = null,
         mapRecognition: Boolean = false,
+        stopFlying: Boolean = false,
+        params: String? = null,
     ) {
+        val logs = ArrayList<String>()
         val events = ArrayList<String>()
         private val frames = ScriptedFrames(states) {
             if ("revoke" in events) advance(1)
@@ -775,6 +891,7 @@ class PathExecutorRouteYieldTest {
         }
         private val scripted = ScriptVision(frames)
         var motionAvailable by scripted::motionAvailable
+        var onMotion by scripted::onMotion
         private val vision = overrideVision ?: scripted
         val touch = RecordingTouchClient(events)
         private var nowNs = 10_000L * 1_000_000L
@@ -806,7 +923,9 @@ class PathExecutorRouteYieldTest {
             referenceSize = IntSize(100, 100),
             miniMap = null,
             joystick = JoystickLayout(50, 50, 10),
-            buttons = GameButton.entries.associateWith { ControlPoint(80, 80) },
+            buttons = GameButton.entries.associateWith {
+                if (mode == MoveMode.Fly && it == GameButton.Attack) ControlPoint(70, 70) else ControlPoint(80, 80)
+            },
             pickup = ControlPoint(90, 90),
         )
         private val input = GameInput(layout, 100, 100, touch)
@@ -816,9 +935,9 @@ class PathExecutorRouteYieldTest {
             gameY = 0.0,
             kind = WaypointKind.Path,
             moveMode = mode,
-            action = null,
-            actionCode = null,
-            actionParams = null,
+            action = if (stopFlying) PathAction.StopFlying else null,
+            actionCode = if (stopFlying) "stop_flying" else null,
+            actionParams = params,
             misidentification = if (mapRecognition) Misidentification(handlingMode = "mapRecognition")
                 else Misidentification(),
         )
@@ -850,7 +969,7 @@ class PathExecutorRouteYieldTest {
             ) {
                 override fun positionFromBigMap(mapName: String): Point2f? = null
             },
-            log = {},
+            log = { logs += it },
             nowMs = { nowNs / 1_000_000L },
             map = map,
             positionProbe = { frame, track ->
