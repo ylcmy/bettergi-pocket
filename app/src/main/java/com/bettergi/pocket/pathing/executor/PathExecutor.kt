@@ -502,7 +502,8 @@ class PathExecutor(
                 }
                 val review = runtime.review
                 if (review != null) {
-                    val eligible = confirmedGround && sample.reliable && vision.motionAvailable
+                    val eligible = confirmedGround && sample.reliable && vision.motionAvailable &&
+                        runtime.isLatestFrame(screen)
                     reviewed = review.afterWalk(runtime, input, screen, PathingSettings.FRAME_INTERVAL_MS, eligible) {
                         groundFix(it, waypoint)
                     }
@@ -510,6 +511,8 @@ class PathExecutor(
                     runtime.delay(PathingSettings.FRAME_INTERVAL_MS)
                 }
             } finally {
+                // 切人或续盾即使未执行成功，也可能已取走未判断运动状态的新帧。
+                if (!runtime.isLatestFrame(screen)) previousGround = false
                 miniMap?.release()
                 screen.bgr.release()
             }

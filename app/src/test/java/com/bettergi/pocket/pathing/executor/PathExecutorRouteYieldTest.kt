@@ -191,8 +191,48 @@ class PathExecutorRouteYieldTest {
     }
 
     @Test
+    fun `failed guardian switch cannot request review with the pre-switch ground frame`() {
+        val states = List(26) { FrameState(
+            distance = if (it == 4) 8f else 100f,
+            motion = if (it == 12) MotionStatus.Unknown else MotionStatus.Ground,
+            atTarget = it >= 13,
+        ) }
+        val h = Harness(states, review = true, guardian = "甲")
+        val result = h.executor.execute(h.route)
+        assertEquals(h.events.toString(), 4, h.events.count { it == "tap:15:5" })
+        assertFalse(h.events.toString(), "reopen" in h.events)
+        assertTrue(result.abortBatch)
+    }
+
+    @Test
+    fun `walking avatar snapshot interrupts consecutive ground even when already active`() {
+        val states = List(20) { FrameState(
+            motion = if (it == 5) MotionStatus.Unknown else MotionStatus.Ground,
+            atTarget = it >= 7,
+        ) }
+        val h = Harness(states, review = true, walker = "七七")
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertTrue(h.events.toString(), "locate:7" in h.events)
+        assertFalse("reopen" in h.events)
+    }
+
+    @Test
+    fun `guardian snapshot breaks ground confirmation until two new walking frames during cooldown`() {
+        val states = List(22) { FrameState(motion = if (it == 5) MotionStatus.Swim else MotionStatus.Ground,
+            atTarget = it >= 9) }
+        for (holds in 2..3) {
+            val h = Harness(states, review = true, guardian = "七七", unknownAt = holds)
+            val result = h.executor.execute(h.route)
+            assertTrue(h.events.toString(), "tap:80:80" in h.events)
+            assertEquals(h.events.toString(), holds == 3, "reopen" in h.events)
+            assertEquals(holds == 2, result.abortBatch)
+            assertEquals(holds == 3, result.isSuccess)
+        }
+    }
+
+    @Test
     fun `guardian skill cannot resume movement into a protected page`() {
-        val h = Harness(List(7) { FrameState() } + FrameState(bigMap = true), guardian = true)
+        val h = Harness(List(7) { FrameState() } + FrameState(bigMap = true), guardian = "七七")
         assertTrue(h.executor.execute(h.route).abortBatch)
         assertTrue(h.events.toString(), "tap:80:80" in h.events)
         assertEquals(h.events.toString(), 1, h.events.count { it == "padHold" })
@@ -341,7 +381,7 @@ class PathExecutorRouteYieldTest {
 
     @Test
     fun `foreground review releases and uses second ground fix at original target without replay`() {
-        val h = Harness(List(15) { FrameState(atTarget = it >= 3) }, review = true)
+        val h = groundReviewHarness()
         val result = h.executor.execute(h.route)
         assertTrue(result.errorMessage, result.isSuccess)
         assertEquals(11200L, h.touch.reopenDeadline)
@@ -405,7 +445,7 @@ class PathExecutorRouteYieldTest {
 
     @Test
     fun `new unknown while verifying ground fixes cancels the batch`() {
-        val h = Harness(List(15) { FrameState(atTarget = it >= 3) }, review = true)
+        val h = groundReviewHarness()
         h.onLocate = {
             if (it == 3 && !h.runtime.review!!.notifyUnknown(10201)) h.runtime.cancel()
         }
@@ -415,7 +455,7 @@ class PathExecutorRouteYieldTest {
 
     @Test
     fun `manual stop during final foreground check beats reopening`() {
-        val h = Harness(List(15) { FrameState(atTarget = it >= 3) }, review = true)
+        val h = groundReviewHarness()
         h.onForeground = { if ("locate:4" in h.events) h.runtime.cancel() }
         assertThrows(CancellationException::class.java) { h.executor.execute(h.route) }
         assertFalse("reopen" in h.events)
@@ -451,6 +491,8 @@ class PathExecutorRouteYieldTest {
         assertEquals(2, h.events.count { it == "padHold" })
     }
 
+    private fun groundReviewHarness() = Harness(List(15) { FrameState(atTarget = it >= 3) }, review = true)
+
     private data class FrameState(
         val sequence: Long? = null,
         val session: Long = 1,
@@ -465,6 +507,7 @@ class PathExecutorRouteYieldTest {
         val option: Pair<Int, Int>? = null,
         val mainUi: Boolean = true,
         val atTarget: Boolean = false,
+        val distance: Float = 100f,
     )
 
     private class ScriptedFrames(private val states: List<FrameState>, val arrival: () -> Long) : PathingFrameSource {
@@ -543,7 +586,8 @@ class PathExecutorRouteYieldTest {
         eventOnly: Boolean = false,
         unknownAt: Int = 2,
         mode: MoveMode = MoveMode.Walk,
-        guardian: Boolean = false,
+        guardian: String? = null,
+        walker: String? = null,
     ) {
         val events = ArrayList<String>()
         private val frames = ScriptedFrames(states) {
@@ -598,14 +642,14 @@ class PathExecutorRouteYieldTest {
         val route = PathingRoute("yield", "Teyvat", null, null, listOf(waypoint))
         private var firstSnapshot = true
         val executor = PathExecutor(
-            party = if (!guardian) null else PathingParty(runtime, input, PartyRecognizer {
+            party = if (guardian == null && walker == null) null else PathingParty(runtime, input, PartyRecognizer {
                 val names = if (firstSnapshot) listOf("七七", "乙", "丙") else listOf("甲", "乙", "丙")
                 firstSnapshot = false
                 PartySnapshot(names.mapIndexed { index, name ->
                     VisibleAvatar(PartyAvatar(name, name, "Cryo", false, true, 10.0, 0.0),
                         IntRect(10, index * 20, 10, 10), 1f)
                 })
-            }, PathingSettings(mainAvatars = emptyList(), guardianShortAvatars = listOf("七七")),
+            }, PathingSettings(mainAvatars = listOfNotNull(walker), guardianShortAvatars = listOfNotNull(guardian)),
                 vision, {}, { nowNs / 1_000_000L }),
             runtime = runtime,
             input = input,
@@ -623,7 +667,7 @@ class PathExecutorRouteYieldTest {
                 if (state.lost) Point2f.DEFAULT else if (state.atTarget) {
                     Point2f(track.imageX.toFloat(), track.imageY.toFloat())
                 } else {
-                    Point2f(track.imageX.toFloat() - 100f, track.imageY.toFloat())
+                    Point2f(track.imageX.toFloat() - state.distance, track.imageY.toFloat())
                 }
             },
         )
