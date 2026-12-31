@@ -7,6 +7,31 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TeleportMathTest {
+    @Test fun iconRowsTakePriorityAndOnlyUniqueFullTextCanReplaceMissingIcons() {
+        val upper = TeleportRow("璃月港", 805, 150, "domain")
+        val duplicate = TeleportRow("蒙德城", 807, 153, "waypoint")
+        val lower = TeleportRow("蒙德", 811, 250, "waypoint")
+        val exact = TeleportRow(" 蒙－德·城 ", 920, 80, null)
+        val rows = listOf(lower, upper, duplicate, exact)
+        assertEquals(lower, TpCatalog.selectRow(rows, "蒙德城"))
+        assertEquals(lower, TpCatalog.selectRow(rows.reversed(), "蒙德城"))
+        assertEquals(upper, TpCatalog.selectRow(rows, ""))
+        assertEquals(exact, TpCatalog.selectRow(listOf(exact), "蒙德-城"))
+        assertEquals(null, TpCatalog.selectRow(listOf(exact), "蒙德"))
+        assertEquals(null, TpCatalog.selectRow(listOf(exact, exact.copy(y = 200)), "蒙德城"))
+        assertEquals(null, TpCatalog.selectRow(listOf(exact), ""))
+        assertEquals(null, TpCatalog.selectRow(listOf(exact.copy(text = "风")), "风"))
+    }
+
+    @Test fun overlapRanksValidRowsFromTopAndReturnsOriginalIndex() {
+        val rows = listOf("蒙德城" to 300.0, " · " to 10.0, "风－" to 20.0, "蒙德港" to 100.0)
+        assertEquals(3, TpCatalog.chooseCandidate(rows, "蒙德"))
+        assertEquals(0, TpCatalog.chooseCandidate(rows, "蒙德城"))
+        assertEquals(3, TpCatalog.chooseCandidate(rows, "璃月"))
+        assertEquals(3, TpCatalog.chooseCandidate(rows, ""))
+        assertEquals(-1, TpCatalog.chooseCandidate(rows.subList(1, 3), "风"))
+    }
+
     @Test
     fun `drag steps keep the total and front-load the distance`() {
         assertEquals(3, MapDrag.stepCount(0.0))

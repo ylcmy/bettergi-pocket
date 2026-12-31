@@ -421,6 +421,9 @@ class MapTeleport(
     private fun confirmTeleport(target: TpPoint) {
         val expected = TpCatalog.normalizeCandidate(target.name)
         runtime.delay(200)
+        var previous: TeleportRow? = null
+        var previousMs = 0L
+        var rowTapped = false
         repeat(CONFIRM_ATTEMPTS) {
             val frame = runtime.nextFrameInSession(200) ?: return@repeat
             try {
@@ -439,6 +442,21 @@ class MapTeleport(
                     log("传送请求已确认")
                     runtime.delay(30)
                     return
+                }
+                if (!rowTapped) {
+                    val row = if (bigMap.isOpen(frame.bgr)) {
+                        TpCatalog.selectRow(bigMap.teleportRows(frame.bgr), expected, k)
+                    } else null
+                    val last = previous
+                    if (last != null && row != null &&
+                        bigMap.isTeleportRowStable(last, row, frame.arrivalElapsedMs - previousMs)
+                    ) {
+                        input.releaseAll()
+                        tapTeleport(row.x, row.y, "传送候选")
+                        rowTapped = true
+                    }
+                    previous = row
+                    previousMs = frame.arrivalElapsedMs
                 }
             } finally {
                 frame.bgr.release()
@@ -518,6 +536,12 @@ class MapTeleport(
 data class TeleportIdentity(val name: String? = null, val type: String? = null)
 
 interface BigMapUi {
+    /** 未标定时只走直接面板。 */
+    fun teleportRows(frame: Mat): List<TeleportRow> = emptyList()
+
+    /** #46 接入跨帧复核前禁止点击。 */
+    fun isTeleportRowStable(previous: TeleportRow, current: TeleportRow, elapsedMs: Long): Boolean = false
+
     /** 仅返回明确识别的目标信息，名称、类型未标定时保持未知。 */
     fun teleportIdentity(frame: Mat): TeleportIdentity? = null
 
