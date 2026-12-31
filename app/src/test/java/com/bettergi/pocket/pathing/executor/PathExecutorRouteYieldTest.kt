@@ -26,6 +26,7 @@ import com.bettergi.pocket.pathing.model.WaypointForTrack
 import com.bettergi.pocket.pathing.model.WaypointKind
 import com.bettergi.pocket.pathing.settings.PathingSettings
 import com.bettergi.pocket.pathing.tp.UnimplementedTeleport
+import com.bettergi.pocket.pathing.vision.MotionEvidence
 import com.bettergi.pocket.pathing.vision.MotionStatus
 import com.bettergi.pocket.pathing.vision.PathingVision
 import com.bettergi.pocket.pathing.vision.UnavailablePathingVision
@@ -190,8 +191,48 @@ class PathExecutorRouteYieldTest {
     }
 
     @Test
+    fun `failed guardian switch cannot request review with the pre-switch ground frame`() {
+        val states = List(26) { FrameState(
+            distance = if (it == 4) 8f else 100f,
+            motion = if (it == 12) MotionStatus.Unknown else MotionStatus.Ground,
+            atTarget = it >= 13,
+        ) }
+        val h = Harness(states, review = true, guardian = "甲")
+        val result = h.executor.execute(h.route)
+        assertEquals(h.events.toString(), 4, h.events.count { it == "tap:15:5" })
+        assertFalse(h.events.toString(), "reopen" in h.events)
+        assertTrue(result.abortBatch)
+    }
+
+    @Test
+    fun `walking avatar snapshot interrupts consecutive ground even when already active`() {
+        val states = List(20) { FrameState(
+            motion = if (it == 5) MotionStatus.Unknown else MotionStatus.Ground,
+            atTarget = it >= 7,
+        ) }
+        val h = Harness(states, review = true, walker = "七七")
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertTrue(h.events.toString(), "locate:7" in h.events)
+        assertFalse("reopen" in h.events)
+    }
+
+    @Test
+    fun `guardian snapshot breaks ground confirmation until two new walking frames during cooldown`() {
+        val states = List(22) { FrameState(motion = if (it == 5) MotionStatus.Swim else MotionStatus.Ground,
+            atTarget = it >= 9) }
+        for (holds in 2..3) {
+            val h = Harness(states, review = true, guardian = "七七", unknownAt = holds)
+            val result = h.executor.execute(h.route)
+            assertTrue(h.events.toString(), "tap:80:80" in h.events)
+            assertEquals(h.events.toString(), holds == 3, "reopen" in h.events)
+            assertEquals(holds == 2, result.abortBatch)
+            assertEquals(holds == 3, result.isSuccess)
+        }
+    }
+
+    @Test
     fun `guardian skill cannot resume movement into a protected page`() {
-        val h = Harness(List(7) { FrameState() } + FrameState(bigMap = true), guardian = true)
+        val h = Harness(List(7) { FrameState() } + FrameState(bigMap = true), guardian = "七七")
         assertTrue(h.executor.execute(h.route).abortBatch)
         assertTrue(h.events.toString(), "tap:80:80" in h.events)
         assertEquals(h.events.toString(), 1, h.events.count { it == "padHold" })
@@ -244,46 +285,141 @@ class PathExecutorRouteYieldTest {
     }
 
     @Test
+    fun `one ground frame cannot authorize walking review`() {
+        val h = Harness(List(15) { FrameState(atTarget = it >= 2) }, review = true, unknownAt = 1)
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertFalse("reopen" in h.events)
+    }
+
+    @Test
+    fun `only consecutive fresh ground in one capture session authorizes review`() {
+        val frames = listOf(FrameState(), FrameState(sequence = 1), FrameState(sequence = 2),
+            FrameState(sequence = 3, motion = MotionStatus.Unknown))
+        fun canResume(prefix: List<FrameState>): Boolean {
+            val h = Harness(prefix + List(15) { FrameState(atTarget = true) },
+                review = true, unknownAt = prefix.size)
+            val result = h.executor.execute(h.route)
+            assertEquals(result.isSuccess, "reopen" in h.events)
+            return result.isSuccess
+        }
+        assertEquals(listOf(false, false, true, false), (1..4).map { canResume(frames.take(it)) })
+        assertFalse(canResume(listOf(FrameState(sequence = 2), FrameState(sequence = 1))))
+        assertFalse(canResume(listOf(FrameState(session = 2), FrameState())))
+    }
+
+    @Test
+    fun `unavailable motion permits walking but cannot authorize review even with a ground reading`() {
+        val unavailable = object : PathingVision by UnavailablePathingVision {
+            override fun motionStatus(frame: Mat) = MotionStatus.Ground
+        }
+        val states = List(15) { FrameState(atTarget = it >= 3) }
+        val walk = Harness(states, unavailable, review = true, eventOnly = true)
+        assertTrue(walk.executor.execute(walk.route).isSuccess)
+        assertTrue("padHold" in walk.events)
+        val interrupted = Harness(states, unavailable, review = true)
+        assertTrue(interrupted.executor.execute(interrupted.route).abortBatch)
+        assertFalse("reopen" in interrupted.events)
+    }
+
+    @Test
+    fun `motion requires one positive signal in a stable main UI frame`() {
+        val states = listOf(
+            FrameState(), FrameState(motion = MotionStatus.Fly), FrameState(motion = MotionStatus.Climb),
+            FrameState(motion = MotionStatus.Swim), FrameState(motion = MotionStatus.Unknown),
+            FrameState(mainUi = false), FrameState(transition = true), FrameState(second = MotionStatus.Swim),
+        )
+        val frames = ScriptedFrames(states) { 1L }
+        val vision = ScriptVision(frames)
+        val actual = states.map {
+            val frame = frames.acquireNewer(0L, 100L)!!
+            try {
+                vision.motionStatus(frame.bgr)
+            } finally {
+                frame.bgr.release()
+            }
+        }
+        assertEquals(listOf(MotionStatus.Ground, MotionStatus.Fly, MotionStatus.Climb, MotionStatus.Swim,
+            MotionStatus.Unknown, MotionStatus.Unknown, MotionStatus.Unknown, MotionStatus.Unknown), actual)
+    }
+
+    @Test
+    fun `motion becoming unavailable between ground frames breaks confirmation`() {
+        val h = Harness(List(15) { FrameState(atTarget = it >= 4) }, review = true, unknownAt = 3)
+        h.onLocate = { h.motionAvailable = it != 1 }
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertFalse("reopen" in h.events)
+    }
+
+    @Test
+    fun `first ground after dialogue cannot reuse ground from before the scene change`() {
+        val states = listOf(FrameState(), FrameState(dialogue = true)) +
+            List(11) { FrameState() } + List(15) { FrameState(atTarget = it > 0) }
+        val h = Harness(states, review = true, eventOnly = true)
+        h.onSleep = {
+            if (h.events.count { it == "padHold" } == 2 && !h.runtime.review!!.notifyUnknown(h.nowMs())) {
+                h.runtime.cancel()
+            }
+        }
+        assertThrows(CancellationException::class.java) { h.executor.execute(h.route) }
+        assertEquals(1, h.events.count { it == "reopen" })
+    }
+
+    @Test
+    fun `connection loss or denied permit during review leaves no further route input`() {
+        for (disconnect in listOf(true, false)) {
+            val h = Harness(List(15) { FrameState(atTarget = it >= 5) }, review = true)
+            if (disconnect) h.onLocate = { if (it == 3) h.connection = "new" }
+            else h.touch.reopenResult = false
+            assertTrue(h.executor.execute(h.route).abortBatch)
+            assertTrue("revoke" in h.events)
+            assertEquals(!disconnect, "reopen" in h.events)
+            assertTrue(h.events.dropWhile { it != "revoke" }.all {
+                it == "revoke" || it == "reopen" || it.startsWith("release") || it.startsWith("locate")
+            })
+        }
+    }
+
+    @Test
     fun `foreground review releases and uses second ground fix at original target without replay`() {
-        val h = Harness(List(15) { FrameState(atTarget = it >= 2) }, review = true)
+        val h = groundReviewHarness()
         val result = h.executor.execute(h.route)
         assertTrue(result.errorMessage, result.isSuccess)
-        assertEquals(11100L, h.touch.reopenDeadline)
+        assertEquals(11200L, h.touch.reopenDeadline)
         val events = h.events.filter { it == "padHold" || it == "revoke" || it == "reopen" || it.startsWith("locate") }
-        assertEquals(listOf("locate:1", "padHold", "revoke", "locate:2", "locate:3", "reopen"), events)
+        assertEquals(listOf("locate:1", "padHold", "locate:2", "padHold", "revoke", "locate:3", "locate:4", "reopen"), events)
     }
 
     @Test
     fun `repeated unknown events cannot extend the first second or enable another attempt`() {
-        val h = Harness(List(15) { FrameState(atTarget = it >= 2) }, review = true, eventOnly = true)
+        val h = Harness(List(15) { FrameState(atTarget = it >= 3) }, review = true, eventOnly = true)
         var sent = false
         h.onSleep = {
-            if (!sent && "padHold" in h.events) {
+            if (!sent && h.events.count { it == "padHold" } == 2) {
                 sent = true
-                assertTrue(h.runtime.review!!.notifyUnknown(10100))
-                assertTrue(h.runtime.review!!.notifyUnknown(10150))
+                assertTrue(h.runtime.review!!.notifyUnknown(10200))
+                assertTrue(h.runtime.review!!.notifyUnknown(10250))
             }
         }
-        h.onLocate = { if (it == 3) h.advance(900) }
+        h.onLocate = { if (it == 4) h.advance(900) }
         assertTrue(h.executor.execute(h.route).abortBatch)
-        assertTrue("locate:3" in h.events)
+        assertTrue("locate:4" in h.events)
         assertFalse("reopen" in h.events)
     }
 
     @Test
     fun `resumed walk may continue but never opens a second review`() {
-        val h = Harness(List(18) { FrameState(atTarget = it >= 4) }, review = true)
+        val h = Harness(List(18) { FrameState(atTarget = it >= 5) }, review = true)
         val result = h.executor.execute(h.route)
         assertTrue(h.events.toString(), result.isSuccess)
         assertEquals(1, h.events.count { it == "reopen" })
-        assertEquals(3, h.events.count { it == "padHold" })
-        assertFalse(h.runtime.review!!.notifyUnknown(10100))
+        assertEquals(4, h.events.count { it == "padHold" })
+        assertFalse(h.runtime.review!!.notifyUnknown(10200))
     }
 
     @Test
     fun `only confirmed ordinary ground walking can wait for foreground`() {
         for (motion in MotionStatus.entries - MotionStatus.Ground) {
-            val h = Harness(listOf(FrameState(motion = motion)) + List(15) { FrameState(atTarget = true) }, review = true)
+            val h = Harness(listOf(FrameState(), FrameState(motion = motion)) + List(15) { FrameState(atTarget = true) }, review = true)
             assertTrue(motion.name, h.executor.execute(h.route).abortBatch)
             assertFalse("reopen" in h.events)
         }
@@ -292,26 +428,26 @@ class PathExecutorRouteYieldTest {
     @Test
     fun `review needs two fresh same-session ground fixes and never clicks through protection`() {
         val badFrames = listOf(
-            FrameState(sequence = 2), FrameState(session = 2), FrameState(arrival = 10100),
+            FrameState(sequence = 3), FrameState(session = 2), FrameState(arrival = 10200),
             FrameState(arrival = 30000), FrameState(motion = MotionStatus.Unknown),
             FrameState(motion = MotionStatus.Fly), FrameState(lost = true),
             FrameState(close = 1 to 2), FrameState(dialogue = true),
         )
         for (bad in badFrames) {
-            val h = Harness(listOf(FrameState(), FrameState(), bad) + List(15) { FrameState(atTarget = true) }, review = true)
+            val h = Harness(List(3) { FrameState() } + bad + List(15) { FrameState(atTarget = true) }, review = true)
             assertTrue(bad.toString(), h.executor.execute(h.route).abortBatch)
             assertFalse(h.events.dropWhile { it != "revoke" }.any { it == "reopen" || it.startsWith("tap") || it == "padHold" })
         }
-        val short = Harness(List(2) { FrameState() }, review = true)
+        val short = Harness(List(3) { FrameState() }, review = true)
         assertTrue(short.executor.execute(short.route).abortBatch)
         assertFalse("reopen" in short.events)
     }
 
     @Test
     fun `new unknown while verifying ground fixes cancels the batch`() {
-        val h = Harness(List(15) { FrameState(atTarget = it >= 2) }, review = true)
+        val h = groundReviewHarness()
         h.onLocate = {
-            if (it == 2 && !h.runtime.review!!.notifyUnknown(10101)) h.runtime.cancel()
+            if (it == 3 && !h.runtime.review!!.notifyUnknown(10201)) h.runtime.cancel()
         }
         assertThrows(CancellationException::class.java) { h.executor.execute(h.route) }
         assertFalse("reopen" in h.events)
@@ -319,15 +455,15 @@ class PathExecutorRouteYieldTest {
 
     @Test
     fun `manual stop during final foreground check beats reopening`() {
-        val h = Harness(List(15) { FrameState(atTarget = it >= 2) }, review = true)
-        h.onForeground = { if ("locate:3" in h.events) h.runtime.cancel() }
+        val h = groundReviewHarness()
+        h.onForeground = { if ("locate:4" in h.events) h.runtime.cancel() }
         assertThrows(CancellationException::class.java) { h.executor.execute(h.route) }
         assertFalse("reopen" in h.events)
     }
 
     @Test
     fun `unconfirmed release or changed client cannot get a walking permit`() {
-        val states = List(15) { FrameState(atTarget = it >= 2) }
+        val states = List(15) { FrameState(atTarget = it >= 3) }
         val locked = Harness(states, review = true)
         locked.touch.revokeResult = false
         assertThrows(TouchReleaseException::class.java) { locked.executor.execute(locked.route) }
@@ -341,7 +477,7 @@ class PathExecutorRouteYieldTest {
     @Test
     fun `nonwalking and unrecognized movement never get a review`() {
         for (mode in listOf(MoveMode.Run, MoveMode.Dash, MoveMode.Swim, MoveMode.Climb, MoveMode.fromCode("future"))) {
-            val h = Harness(List(15) { FrameState(atTarget = it >= 2) }, review = true, mode = mode)
+            val h = Harness(List(15) { FrameState(atTarget = it >= 3) }, review = true, mode = mode)
             assertTrue(mode.name, h.executor.execute(h.route).abortBatch)
             assertFalse("reopen" in h.events)
         }
@@ -349,11 +485,13 @@ class PathExecutorRouteYieldTest {
 
     @Test
     fun `client loss while opening fresh permit stops before the next movement`() {
-        val h = Harness(List(16) { FrameState(atTarget = it >= 3) }, review = true)
+        val h = Harness(List(16) { FrameState(atTarget = it >= 4) }, review = true)
         h.onForeground = { if ("reopen" in h.events) h.client = "com.miHoYo.GenshinImpact" }
         assertTrue(h.executor.execute(h.route).abortBatch)
-        assertEquals(1, h.events.count { it == "padHold" })
+        assertEquals(2, h.events.count { it == "padHold" })
     }
+
+    private fun groundReviewHarness() = Harness(List(15) { FrameState(atTarget = it >= 3) }, review = true)
 
     private data class FrameState(
         val sequence: Long? = null,
@@ -361,12 +499,15 @@ class PathExecutorRouteYieldTest {
         val arrival: Long? = null,
         val lost: Boolean = false,
         val motion: MotionStatus = MotionStatus.Ground,
+        val second: MotionStatus? = null,
+        val transition: Boolean = false,
         val bigMap: Boolean = false,
         val close: Pair<Int, Int>? = null,
         val dialogue: Boolean = false,
         val option: Pair<Int, Int>? = null,
         val mainUi: Boolean = true,
         val atTarget: Boolean = false,
+        val distance: Float = 100f,
     )
 
     private class ScriptedFrames(private val states: List<FrameState>, val arrival: () -> Long) : PathingFrameSource {
@@ -390,7 +531,12 @@ class PathExecutorRouteYieldTest {
     }
 
     private class ScriptVision(private val frames: ScriptedFrames) : PathingVision {
-        override fun motionStatus(frame: Mat): MotionStatus = frames.state(frame).motion
+        override var motionAvailable = true
+        override fun motionEvidence(frame: Mat): MotionEvidence {
+            val state = frames.state(frame)
+            return MotionEvidence(setOfNotNull(state.motion.takeUnless { it == MotionStatus.Unknown }, state.second),
+                state.transition)
+        }
         override fun isInMainUi(frame: Mat): Boolean = frames.state(frame).mainUi
         override fun isInBigMap(frame: Mat): Boolean = frames.state(frame).bigMap
         override fun closeButton(frame: Mat): Pair<Int, Int>? = frames.state(frame).close
@@ -438,17 +584,23 @@ class PathExecutorRouteYieldTest {
         overrideVision: PathingVision? = null,
         review: Boolean = false,
         eventOnly: Boolean = false,
+        unknownAt: Int = 2,
         mode: MoveMode = MoveMode.Walk,
-        guardian: Boolean = false,
+        guardian: String? = null,
+        walker: String? = null,
     ) {
         val events = ArrayList<String>()
         private val frames = ScriptedFrames(states) {
             if ("revoke" in events) advance(1)
             nowNs / 1_000_000
         }
-        private val vision = overrideVision ?: ScriptVision(frames)
+        private val scripted = ScriptVision(frames)
+        var motionAvailable by scripted::motionAvailable
+        private val vision = overrideVision ?: scripted
         val touch = RecordingTouchClient(events)
         private var nowNs = 10_000L * 1_000_000L
+        fun nowMs() = nowNs / 1_000_000L
+        var connection = "connection"
         var client = "com.miHoYo.Yuanshen"
         var onForeground = {}
         var onSleep = {}
@@ -460,11 +612,11 @@ class PathExecutorRouteYieldTest {
             nanoTime = { nowNs },
             review = if (!review) null else ForegroundReview("com.miHoYo.Yuanshen", "connection", { nowNs / 1_000_000 }) {
                 onForeground()
-                val unknown = !eventOnly && "padHold" in events && "revoke" !in events
+                val unknown = !eventOnly && events.count { it == "padHold" } >= unknownAt && "revoke" !in events
                 ForegroundState(
                     if (unknown) ForegroundStatus.UNKNOWN else ForegroundStatus.FOREGROUND,
-                    ForegroundReason.SYSTEM_OBSTRUCTION, "test", 10100L,
-                    "connection", client,
+                    ForegroundReason.SYSTEM_OBSTRUCTION, "test", nowNs / 1_000_000,
+                    connection, client,
                 )
             },
         )
@@ -490,14 +642,14 @@ class PathExecutorRouteYieldTest {
         val route = PathingRoute("yield", "Teyvat", null, null, listOf(waypoint))
         private var firstSnapshot = true
         val executor = PathExecutor(
-            party = if (!guardian) null else PathingParty(runtime, input, PartyRecognizer {
+            party = if (guardian == null && walker == null) null else PathingParty(runtime, input, PartyRecognizer {
                 val names = if (firstSnapshot) listOf("七七", "乙", "丙") else listOf("甲", "乙", "丙")
                 firstSnapshot = false
                 PartySnapshot(names.mapIndexed { index, name ->
                     VisibleAvatar(PartyAvatar(name, name, "Cryo", false, true, 10.0, 0.0),
                         IntRect(10, index * 20, 10, 10), 1f)
                 })
-            }, PathingSettings(mainAvatars = emptyList(), guardianShortAvatars = listOf("七七")),
+            }, PathingSettings(mainAvatars = listOfNotNull(walker), guardianShortAvatars = listOfNotNull(guardian)),
                 vision, {}, { nowNs / 1_000_000L }),
             runtime = runtime,
             input = input,
@@ -515,7 +667,7 @@ class PathExecutorRouteYieldTest {
                 if (state.lost) Point2f.DEFAULT else if (state.atTarget) {
                     Point2f(track.imageX.toFloat(), track.imageY.toFloat())
                 } else {
-                    Point2f(track.imageX.toFloat() - 100f, track.imageY.toFloat())
+                    Point2f(track.imageX.toFloat() - state.distance, track.imageY.toFloat())
                 }
             },
         )
