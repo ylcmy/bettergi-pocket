@@ -11,6 +11,7 @@ import com.bettergi.pocket.pathing.map.SceneMap
 import com.bettergi.pocket.pathing.map.MapManager
 import com.bettergi.pocket.pathing.minimap.MiniMapLocator
 import com.bettergi.pocket.pathing.model.HandledException
+import com.bettergi.pocket.pathing.model.TeleportAbortException
 import com.bettergi.pocket.pathing.model.MoveMode
 import com.bettergi.pocket.pathing.model.NormalEndException
 import com.bettergi.pocket.pathing.model.PathAction
@@ -49,6 +50,7 @@ class PathExecutor(
     /** Debug 入口只请求一次实际脱离，正常路线默认关闭；仍在同一条路线线程内执行。 */
     private val requestRecovery: () -> Boolean = { false },
     private val map: SceneMap? = null,
+    private val setTeleportPosition: (Float, Float) -> Unit = Navigation::setPrevPosition,
     private val positionProbe: ((CapturedBgrFrame, WaypointForTrack) -> Point2f)? = null,
 ) {
     private val rotate = CameraRotateTask(runtime, input, locator, log)
@@ -82,6 +84,8 @@ class PathExecutor(
     fun execute(route: PathingRoute): PathingResult = input.withReleasedInput {
         try {
             executeRoute(route)
+        } catch (e: TeleportAbortException) {
+            PathingResult(false, e.message)
         } catch (e: RouteAbortException) {
             PathingResult(false, e.message ?: "地图追踪已终止。", abortBatch = true)
         }
@@ -215,7 +219,7 @@ class PathExecutor(
             force = waypoint.action == PathAction.ForceTp,
         )
         val image = map.convertGenshinMapCoordinatesToImageCoordinates(arrived)
-        Navigation.setPrevPosition(image.x, image.y)
+        setTeleportPosition(image.x, image.y)
         runtime.delay(500)
         party?.invalidate()
     }

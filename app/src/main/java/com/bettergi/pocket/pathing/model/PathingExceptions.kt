@@ -3,6 +3,9 @@ package com.bettergi.pocket.pathing.model
 /** 放弃当前路径段，不再重试。来源：BGI `HandledException`。 */
 class HandledException(message: String) : Exception(message)
 
+/** 传送结果无法安全继续，不重试或跳到下一段。 */
+class TeleportAbortException(message: String) : Exception(message)
+
 /** 正常结束当前路径段。来源：BGI `NormalEndException`。 */
 class NormalEndException(message: String) : Exception(message)
 

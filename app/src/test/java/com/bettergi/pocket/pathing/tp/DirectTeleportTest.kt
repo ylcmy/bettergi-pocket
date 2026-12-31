@@ -1,0 +1,216 @@
+package com.bettergi.pocket.pathing.tp
+
+import com.bettergi.pocket.capture.CapturedBgrFrame
+import com.bettergi.pocket.pathing.PathingLayout
+import com.bettergi.pocket.pathing.PathingTestData
+import com.bettergi.pocket.pathing.common.Point2f
+import com.bettergi.pocket.pathing.executor.*
+import com.bettergi.pocket.pathing.input.GameInput
+import com.bettergi.pocket.pathing.input.TouchClient
+import com.bettergi.pocket.pathing.map.*
+import com.bettergi.pocket.pathing.minimap.MiniMapLayout
+import com.bettergi.pocket.pathing.minimap.MiniMapLocator
+import com.bettergi.pocket.pathing.model.*
+import com.bettergi.pocket.pathing.settings.PathingSettings
+import com.bettergi.pocket.pathing.vision.UnavailablePathingVision
+import com.bettergi.pocket.recognition.IntRect
+import com.bettergi.pocket.recognition.IntSize
+import org.junit.Assert.*
+import org.junit.Test
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.Rect
+import java.io.File
+
+class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
+    private val point = Waypoint(960.0, 544.0, WaypointKind.Teleport, MoveMode.Walk,
+        null, null, null, Misidentification())
+    private val taps = mutableListOf<Pair<Int, Int>>()
+    private val writes = mutableListOf<Point2f>()
+    private var ms = 10000L
+    private var sequence = 0L
+    private var stopReason: String? = null
+    private val runtime = PathingRuntime(this, { ms += it }, { ms * 1000000 }) { stopReason }
+    private val target = TpPoint(1, "waypoint", "蒙德城", "", 960.0, 544.0)
+    private val button = 1700 to 950
+    private val click = 960 to 544
+
+    @Test fun timeoutStopsBeforeNextSegment() {
+        val result = execute(point, point)
+        assertFalse(result.isSuccess)
+        assertEquals(listOf(click, button), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    private var viewLeft = 0
+
+    @Test fun staleMapProjectionCannotTapOutsideScreen() {
+        viewLeft = 125
+        assertFalse(execute(point).isSuccess)
+        assertTrue(taps.isEmpty())
+        assertTrue(writes.isEmpty())
+    }
+
+    private var failedTap = 0
+
+    @Test fun rejectedTapEndsRouteAtThatRequest() {
+        for (index in 1..2) {
+            taps.clear()
+            failedTap = index
+            val result = execute(point, point)
+            assertFalse(result.isSuccess)
+            assertTrue(result.errorMessage.orEmpty().contains("点击"))
+            assertEquals(listOf(click, button).take(index), taps)
+            assertTrue(writes.isEmpty())
+        }
+    }
+
+    private enum class Page { Map, Loading, World, Both }
+    private var page = Page.Map
+    private var loading = emptyList<Page>()
+    private var poll = 0
+    private var duplicateAt = -1
+    private var disconnectAt = -1
+
+    @Test fun twoFreshWorldFramesDirectlyAfterMapConfirmArrival() {
+        loading = listOf(Page.World, Page.World)
+        val result = execute(point)
+        assertTrue(result.errorMessage, result.isSuccess)
+        assertEquals(2, poll)
+        assertEquals(listOf(Point2f(960f, 544f)), writes)
+    }
+
+    @Test fun onlyDistinctWorldFramesAfterLeavingMapConfirmArrival() {
+        loading = listOf(Page.Loading, Page.World, Page.World, Page.Both, Page.World,
+            Page.Loading, Page.World, Page.World)
+        duplicateAt = 3
+        val result = execute(point)
+        assertTrue(result.errorMessage, result.isSuccess)
+        assertEquals(8, poll)
+        assertEquals(listOf(Point2f(960f, 544f)), writes)
+    }
+
+    @Test fun captureSessionChangeAbortsWithoutWritingPosition() {
+        loading = listOf(Page.Loading, Page.World, Page.World)
+        disconnectAt = 3
+        val result = execute(point, point)
+        assertTrue(result.abortBatch)
+        assertEquals(listOf(click, button), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    private var onPanel: () -> Unit = {}
+
+    @Test fun cancellationDuringRecognitionPreventsFinalTap() =
+        assertPanelStop { runtime.cancel() }
+
+    @Test fun revokedPermitDuringRecognitionPreventsFinalTap() =
+        assertPanelStop { stopReason = "许可失效" }
+
+    private fun assertPanelStop(stop: () -> Unit) {
+        onPanel = stop
+        assertThrows(java.util.concurrent.CancellationException::class.java) { execute(point, point) }
+        assertEquals(listOf(click), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    private var identity: TeleportIdentity? = null
+    override fun teleportIdentity(frame: Mat) = identity
+
+    @Test fun conflictingPanelStopsBeforeFinalRequest() {
+        for (conflict in listOf(TeleportIdentity(name = "璃月港"), TeleportIdentity(type = "domain"))) {
+            identity = conflict
+            taps.clear()
+            assertFalse(execute(point, point).isSuccess)
+            assertEquals(listOf(click), taps)
+            assertTrue(writes.isEmpty())
+        }
+    }
+
+    @Test fun forcedCoordinatesIgnorePlaceholderAndReturnExactLocation() {
+        identity = TeleportIdentity("璃月港", "domain")
+        loading = listOf(Page.Loading, Page.World, Page.World)
+        val result = execute(point.copy(gameX = 962.0, action = PathAction.ForceTp, actionCode = "force_tp"))
+        assertTrue(result.errorMessage, result.isSuccess)
+        assertEquals(listOf(962 to 544, button), taps)
+        assertEquals(listOf(Point2f(962f, 544f)), writes)
+    }
+
+    @Test fun walkingTimeoutAfterConfirmedArrivalCanRepeatTeleport() {
+        loading = listOf(Page.Loading, Page.World, Page.World)
+        identity = TeleportIdentity("蒙德·城", "waypoint")
+        val result = execute(point, point.copy(kind = WaypointKind.Path, gameX = 1060.0))
+        assertTrue(result.errorMessage, result.isSuccess)
+        assertEquals(listOf(click, button, click, button), taps)
+        assertEquals(List(2) { Point2f(960f, 544f) }, writes)
+    }
+
+    private fun execute(vararg points: Waypoint): PathingResult {
+        PathingTestData.ensureOpenCv()
+        val size = IntSize(1920, 1080)
+        val input = GameInput(PathingLayout(size, null), 1920, 1080, this)
+        val map = object : SceneMap by TeyvatTemplateMatchMap(FileMapAssetSource(File("."))) {
+            override fun getBigMapPosition(greyBigMapMat: Mat) = Point2f(120f, 68f)
+            override fun getBigMapRect(greyBigMapMat: Mat) = Rect(viewLeft, 0, 240, 135)
+            override fun convertImageCoordinatesToGenshinMapCoordinates(imageCoordinates: Point2f) = imageCoordinates
+            override fun convertGenshinMapCoordinatesToImageCoordinates(genshinMapCoordinates: Point2f?) =
+                requireNotNull(genshinMapCoordinates)
+        }
+        val teleport = MapTeleport(runtime, input, null, 1920, 1080,
+            listOf(target, target.copy(id = 2, x = 1200.0)), this, log = {}, sceneMap = map)
+        // 定位由 positionProbe 提供，裁剪区置于帧外以跳过未标定的视角转动。
+        return PathExecutor(runtime, input, MiniMapLocator(MiniMapLayout(size, IntRect(-500, 0, 100, 100))),
+            PathingSettings(), UnavailablePathingVision, teleport, {}, nowMs = { ms }, map = map,
+            positionProbe = { _, waypoint ->
+                if (writes.size == 1) {
+                    ms += 240001
+                    Point2f(960f, 544f)
+                } else Point2f(waypoint.imageX.toFloat(), waypoint.imageY.toFloat())
+            },
+            setTeleportPosition = { x, y -> writes += Point2f(x, y) })
+            .execute(PathingRoute("direct", "Teyvat", null, null, points.toList()))
+    }
+
+    override fun isCapturing() = true
+    override fun acquireNewer(afterSequence: Long, timeoutMs: Long): CapturedBgrFrame {
+        if (taps.lastOrNull() == button) {
+            page = loading.getOrNull(poll++) ?: Page.Map
+        }
+        if (poll != duplicateAt) sequence++
+        return CapturedBgrFrame(8, 8, Mat(8, 8, CvType.CV_8UC3), sequence,
+            if (poll == disconnectAt) 8L else 7L, ms)
+    }
+
+    override fun isOpen(frame: Mat) = page == Page.Map || page == Page.Both
+    override fun isWorldUi(frame: Mat) = page == Page.World || page == Page.Both
+    override fun closeButton(frame: Mat) = null
+    override fun zoomLevel(frame: Mat) = 2.0
+    override fun observedIcons(frame: Mat) = listOf(MapIcon(960.0, 544.0, setOf("waypoint")))
+    override fun teleportButton(frame: Mat): Pair<Int, Int> {
+        onPanel()
+        return button
+    }
+
+    override fun tap(x: Int, y: Int, durationMs: Long): Boolean {
+        taps += x to y
+        poll = 0
+        return taps.size != failedTap
+    }
+    private var releaseConfirmed = true
+    override fun releaseAll() = releaseConfirmed || taps.isEmpty()
+
+    @Test fun unconfirmedReleasePreventsFinalRequest() {
+        releaseConfirmed = false
+        assertThrows(com.bettergi.pocket.pathing.input.TouchReleaseException::class.java) { execute(point, point) }
+        assertEquals(listOf(click), taps)
+        assertTrue(writes.isEmpty())
+    }
+    override fun padHold(x: Int, y: Int) = error("unexpected hold")
+    override fun padRelease() = true
+    override fun buttonDown(id: String, x: Int, y: Int) = error("unexpected button")
+    override fun buttonUp(id: String) = true
+    override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long) = error("unexpected swipe")
+    override fun dragBegin(x: Int, y: Int) = error("unexpected drag")
+    override fun dragStep(x: Int, y: Int, durationMs: Long) = error("unexpected drag")
+    override fun dragEnd() = true
+}
