@@ -33,30 +33,6 @@ import java.util.concurrent.CancellationException
 import kotlin.math.abs
 import org.opencv.core.Mat
 
-internal class GroundHistory {
-    private var session: Long? = null
-    private var sequence = 0L
-    private var previousGround = false
-
-    fun invalidate() {
-        previousGround = false
-    }
-
-    fun observe(frame: CapturedBgrFrame, vision: PathingVision): Boolean {
-        if (frame.sessionId != session) {
-            session = frame.sessionId
-            sequence = 0L
-            invalidate()
-        }
-        if (frame.sequence <= sequence) return false
-        sequence = frame.sequence
-        val ground = vision.motionAvailable && vision.motionStatus(frame.bgr) == MotionStatus.Ground
-        val confirmed = previousGround && ground
-        previousGround = ground
-        return confirmed
-    }
-}
-
 /**
  * 路线主循环。早期删除项（切队、回血、赶路、月卡、结束条件）不再进入循环；现已恢复队伍内切人和生存位战技。
  * 来源：BGI `PathExecutor`。
@@ -304,9 +280,9 @@ class PathExecutor(
         var alignmentFrames = 0
         var walkPrepared = false
         var reviewed: GuardedFrame? = null
-        val groundHistory = GroundHistory()
+        val groundConfirmation = GroundConfirmation()
         fun resetAfterYield() {
-            groundHistory.invalidate()
+            groundConfirmation.invalidate()
             previousPosition = null
             history.clear()
             lastRecord = nowMs()
@@ -332,7 +308,7 @@ class PathExecutor(
                 runtime.delay(0)
                 if (guarded.yielded) resetAfterYield()
                 val confirmedGround = runtime.review != null && waypoint.moveMode == MoveMode.Walk &&
-                    groundHistory.observe(screen, vision)
+                    groundConfirmation.observe(screen, vision)
                 if (!walkPrepared) {
                     var yielded = false
                     if (waypoint.moveMode !in listOf(MoveMode.Fly, MoveMode.Climb, MoveMode.Swim)) {
@@ -350,7 +326,7 @@ class PathExecutor(
                     ?: positionAndTime(screen, miniMap, waypoint)
                 position = sample.point
                 extraMs = sample.extraMs
-                if (!sample.reliable) groundHistory.invalidate()
+                if (!sample.reliable) groundConfirmation.invalidate()
                 if (guarded.yielded && position.isDefault) {
                     throw RouteAbortException("剧情或异常界面处理后无法重新定位，地图追踪已终止。")
                 }
@@ -424,7 +400,7 @@ class PathExecutor(
                             lastSprintAt = nowMs()
                             offAngleFrames = 0
                             offAngleSince = 0L
-                            groundHistory.invalidate()
+                            groundConfirmation.invalidate()
                             position = recoveryPosition(waypoint)
                             if (position.isDefault) throw RetryException("回退后定位失败，停止当前行走")
                             stablePosition = position
@@ -516,8 +492,8 @@ class PathExecutor(
                 }
                 val review = runtime.review
                 if (review != null) {
-                    val eligible = confirmedGround && sample.reliable && vision.motionAvailable &&
-                        runtime.isLatestFrame(screen)
+                    // confirmedGround 由 GroundConfirmation.observe 产出，已要求运动识别可用。
+                    val eligible = confirmedGround && sample.reliable && runtime.isLatestFrame(screen)
                     reviewed = review.afterWalk(runtime, input, screen, PathingSettings.FRAME_INTERVAL_MS, eligible) {
                         groundFix(it, waypoint)
                     }
@@ -526,7 +502,7 @@ class PathExecutor(
                 }
             } finally {
                 // 切人或续盾即使未执行成功，也可能已取走未判断运动状态的新帧。
-                if (!runtime.isLatestFrame(screen)) groundHistory.invalidate()
+                if (!runtime.isLatestFrame(screen)) groundConfirmation.invalidate()
                 miniMap?.release()
                 screen.bgr.release()
             }

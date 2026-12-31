@@ -447,11 +447,11 @@ class PathExecutorRouteYieldTest {
             FrameState(sequence = 3, motion = MotionStatus.Unknown))
         val source = ScriptedFrames(frames) { 0L }
         val vision = ScriptVision(source)
-        val history = GroundHistory()
+        val confirmation = GroundConfirmation()
         val confirmations = frames.map {
             val frame = requireNotNull(source.acquireNewer(0, 0))
             try {
-                history.observe(frame, vision)
+                confirmation.observe(frame, vision)
             } finally {
                 frame.bgr.release()
             }

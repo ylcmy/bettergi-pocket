@@ -1,18 +1,16 @@
 package com.bettergi.pocket.pathing.tp
 
-import com.bettergi.pocket.capture.CapturedBgrFrame
 import com.bettergi.pocket.pathing.ControlPoint
 import com.bettergi.pocket.pathing.common.Point2f
 import com.bettergi.pocket.pathing.executor.PathingRuntime
 import com.bettergi.pocket.pathing.input.GameInput
-import com.bettergi.pocket.pathing.input.TouchReleaseException
 import com.bettergi.pocket.pathing.map.MapManager
 import com.bettergi.pocket.pathing.map.SceneMap
 import com.bettergi.pocket.pathing.map.TeyvatMap
 import com.bettergi.pocket.pathing.minimap.MiniMapLocator
 import com.bettergi.pocket.pathing.model.HandledException
-import com.bettergi.pocket.pathing.model.TeleportAbortException
 import com.bettergi.pocket.pathing.model.RouteAbortException
+import com.bettergi.pocket.pathing.model.TeleportAbortException
 import org.opencv.core.Mat
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
@@ -61,7 +59,6 @@ class MapTeleport(
         switchCountry(target.country)
         dragToward(target.x, target.y, mapName)
         val frame = runtime.nextFrameInSession(500) ?: throw HandledException("打开大地图后没有新画面")
-        val cursor = TeleportFrames(frame)
         try {
             if (!bigMap.isOpen(frame.bgr)) throw TeleportAbortException("点击前未确认大地图")
             val observed = IconAlignment.mergeNearby(bigMap.observedIcons(frame.bgr))
@@ -98,8 +95,8 @@ class MapTeleport(
         } finally {
             frame.bgr.release()
         }
-        confirmTeleport(cursor, target)
-        waitUntilLoaded(cursor)
+        confirmTeleport(target)
+        waitUntilLoaded()
         input.releaseAll()
         runtime.checkActive()
         return Point2f(target.x.toFloat(), target.y.toFloat())
@@ -215,7 +212,7 @@ class MapTeleport(
         try {
             closeMapAndWait()
         } catch (error: Throwable) {
-            if (!input.revokeRouteActions()) throw TouchReleaseException()
+            input.revokeOrFail()
             throw error
         }
     }
@@ -223,13 +220,12 @@ class MapTeleport(
     private fun closeMapAndWait() {
         var regionTapped = false
         var mapTapped = false
-        // 沿用 WaitForCloseMap 的十次轮询，过渡期间同一层只点一次。
-        for (attempt in 0..10) {
-            if (attempt > 0) runtime.delay(200)
-            val frame = runtime.nextFrameInSession(500) ?: break
+        for (attempt in 0..CLOSE_POLLS) {
+            if (attempt > 0) runtime.delay(CLOSE_POLL_DELAY_MS)
+            val frame = runtime.nextFrameInSession(CLOSE_FRAME_TIMEOUT_MS) ?: break
             try {
                 if (bigMap.isWorldUi(frame.bgr)) return
-                if (mapTapped || !bigMap.isOpen(frame.bgr) || attempt == 10) continue
+                if (mapTapped || !bigMap.isOpen(frame.bgr) || attempt == CLOSE_POLLS) continue
                 val region = bigMap.isRegionPanelOpen(frame.bgr)
                 if (region && regionTapped) continue
                 val close = bigMap.mapCloseButton(frame.bgr) ?: continue
@@ -421,26 +417,13 @@ class MapTeleport(
         if (!input.tapNative(x, y).succeeded) throw TeleportAbortException("${label}点击结果不明")
     }
 
-    private class TeleportFrames(initial: CapturedBgrFrame) {
-        private val session = initial.sessionId
-        private var sequence = initial.sequence
-
-        fun accept(frame: CapturedBgrFrame): Boolean {
-            if (frame.sessionId != session) throw RouteAbortException("传送期间屏幕共享会话已变更")
-            if (frame.sequence <= sequence) return false
-            sequence = frame.sequence
-            return true
-        }
-    }
-
     /** 点到传送图标后等面板，再点传送按钮。来源：BGI `WaitForTeleportPanelAndConfirm`。 */
-    private fun confirmTeleport(cursor: TeleportFrames, target: TpPoint) {
+    private fun confirmTeleport(target: TpPoint) {
         val expected = TpCatalog.normalizeCandidate(target.name)
         runtime.delay(200)
         repeat(CONFIRM_ATTEMPTS) {
-            val frame = runtime.nextFrame(200) ?: return@repeat
+            val frame = runtime.nextFrameInSession(200) ?: return@repeat
             try {
-                if (!cursor.accept(frame)) return@repeat
                 val button = bigMap.teleportButton(frame.bgr)
                 if (button != null) {
                     val identity = bigMap.teleportIdentity(frame.bgr)
@@ -469,14 +452,19 @@ class MapTeleport(
      * 传送按钮点下去以后，先离开大地图，再连续看到主界面。
      * 来源：BGI 等加载，最多 600 次、每次 100 ms。
      */
-    private fun waitUntilLoaded(cursor: TeleportFrames) {
+    private fun waitUntilLoaded() {
         var worldStreak = 0
+        var leftBigMap = false
         repeat(LOAD_POLLS) {
             runtime.delay(100)
-            val frame = runtime.nextFrame(200) ?: return@repeat
+            val frame = runtime.nextFrameInSession(200) ?: return@repeat
             try {
-                if (!cursor.accept(frame)) return@repeat
-                if (bigMap.isOpen(frame.bgr) || !bigMap.isWorldUi(frame.bgr)) {
+                val mapOpen = bigMap.isOpen(frame.bgr)
+                if (!mapOpen && !leftBigMap) {
+                    leftBigMap = true
+                    log("已离开大地图")
+                }
+                if (mapOpen || !bigMap.isWorldUi(frame.bgr)) {
                     worldStreak = 0
                 } else if (++worldStreak == 2) {
                     log("传送完成，已连续确认主界面")
@@ -520,6 +508,10 @@ class MapTeleport(
         const val CONFIRM_ATTEMPTS = 24
         /** BGI 等加载：600 × 100 ms。 */
         const val LOAD_POLLS = 600
+        /** BGI `WaitForCloseMap`：十次轮询，过渡期间同一层只点一次。 */
+        const val CLOSE_POLLS = 10
+        const val CLOSE_POLL_DELAY_MS = 200L
+        const val CLOSE_FRAME_TIMEOUT_MS = 500L
     }
 }
 

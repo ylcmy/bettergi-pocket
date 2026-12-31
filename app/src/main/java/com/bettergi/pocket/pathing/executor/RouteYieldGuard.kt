@@ -3,7 +3,6 @@ package com.bettergi.pocket.pathing.executor
 import com.bettergi.pocket.capture.CapturedBgrFrame
 import com.bettergi.pocket.pathing.common.Point2f
 import com.bettergi.pocket.pathing.input.GameInput
-import com.bettergi.pocket.pathing.input.TouchReleaseException
 import com.bettergi.pocket.pathing.model.RouteAbortException
 import com.bettergi.pocket.pathing.vision.AnomalyCloseTarget
 import com.bettergi.pocket.pathing.vision.PathingVision
@@ -51,7 +50,7 @@ internal class RouteYieldGuard(
         var current = revokeOnFailure { nextFrame("路线执行时") }
         var yielded = false
         var closeAttempts = 0
-        var lastCloseTarget: Pair<Int, Int>? = null
+        var lastClosePoint: Pair<Int, Int>? = null
         while (true) {
             val observation = observe(current.bgr)
             when (observation.scene) {
@@ -67,11 +66,11 @@ internal class RouteYieldGuard(
                     }
                     val close = observation.closeTarget
                     val point = close.x to close.y
-                    if (point == lastCloseTarget || closeAttempts >= MAX_CLOSE_ATTEMPTS) {
+                    if (point == lastClosePoint || closeAttempts >= MAX_CLOSE_ATTEMPTS) {
                         throw RouteAbortException("异常界面未关闭，地图追踪已终止。")
                     }
                     closeAttempts++
-                    lastCloseTarget = point
+                    lastClosePoint = point
                     yielded = true
                     log("检测到异常界面，已释放路线输入，点击关闭")
                     current = withReopenedPermit {
@@ -139,7 +138,7 @@ internal class RouteYieldGuard(
 
     private fun revokeAndRelease(frame: CapturedBgrFrame) {
         try {
-            if (!input.revokeRouteActions()) throw TouchReleaseException()
+            input.revokeOrFail()
         } finally {
             frame.bgr.release()
         }
@@ -157,7 +156,7 @@ internal class RouteYieldGuard(
         try {
             action()
         } catch (error: Throwable) {
-            if (!input.revokeRouteActions()) throw TouchReleaseException()
+            input.revokeOrFail()
             throw error
         }
 

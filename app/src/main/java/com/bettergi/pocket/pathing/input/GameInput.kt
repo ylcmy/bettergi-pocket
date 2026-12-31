@@ -175,6 +175,11 @@ class GameInput(
         return client.revokePermitAndRelease(timeoutMs)
     }
 
+    /** 撤销路线输入许可并确认触点抬起；未确认时终止整个批次。 */
+    fun revokeOrFail() {
+        if (!revokeRouteActions()) throw TouchReleaseException()
+    }
+
     fun reopenRouteActions(deadlineElapsedMs: Long? = null): Boolean = client.reopenPermit(deadlineElapsedMs)
 
     /** 每个独立动作开始和退出时都清空排队操作，并等待所有触点实际抬起。 */
