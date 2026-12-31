@@ -1,13 +1,17 @@
 package com.bettergi.pocket.pathing.tp
 
+import com.bettergi.pocket.capture.CapturedBgrFrame
 import com.bettergi.pocket.pathing.ControlPoint
+import com.bettergi.pocket.pathing.model.RouteAbortException
 import com.bettergi.pocket.pathing.common.Point2f
 import com.bettergi.pocket.pathing.executor.PathingRuntime
 import com.bettergi.pocket.pathing.input.GameInput
 import com.bettergi.pocket.pathing.map.MapManager
+import com.bettergi.pocket.pathing.map.SceneMap
 import com.bettergi.pocket.pathing.map.TeyvatMap
 import com.bettergi.pocket.pathing.minimap.MiniMapLocator
 import com.bettergi.pocket.pathing.model.HandledException
+import com.bettergi.pocket.pathing.model.TeleportAbortException
 import org.opencv.core.Mat
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
@@ -32,6 +36,7 @@ class MapTeleport(
     private val regionButton: ControlPoint? = null,
     private val log: (String) -> Unit,
     private val random: () -> Double = { Math.random() },
+    private val sceneMap: SceneMap? = null,
 ) : PathingTeleport {
     /** 原生 / 1080p 的内容尺度 `k`，与 BGI `ScaleTo1080PRatio` 相同。 */
     private val k = min(screenWidth / 1920.0, screenHeight / 1080.0)
@@ -46,7 +51,7 @@ class MapTeleport(
         val nearest = TpCatalog.nearest(points, gameX, gameY, 2)
         if (nearest.size < 2) throw HandledException("传送点不足 2 个，无法选择目标")
         val target = if (force) {
-            TpPoint(id = -1, type = "", name = "强制坐标", country = "", x = gameX, y = gameY)
+            TpPoint(id = -1, type = "", name = "", country = "", x = gameX, y = gameY)
         } else {
             nearest[0]
         }
@@ -55,7 +60,9 @@ class MapTeleport(
         switchCountry(target.country)
         dragToward(target.x, target.y, mapName)
         val frame = runtime.nextFrame(500) ?: throw HandledException("打开大地图后没有新画面")
+        val cursor = TeleportFrames(frame)
         try {
+            if (!bigMap.isOpen(frame.bgr)) throw TeleportAbortException("点击前未确认大地图")
             val observed = IconAlignment.mergeNearby(bigMap.observedIcons(frame.bgr))
             if (observed.isEmpty()) {
                 throw HandledException("没有识别到传送图标。图标模板还没标定")
@@ -83,14 +90,18 @@ class MapTeleport(
             if (hypot(click.first - clickPoint.first, click.second - clickPoint.second) > allowed) {
                 throw HandledException("地图校正量超过相邻点安全距离")
             }
-            log("传送点点击：${click.first.roundToInt()},${click.second.roundToInt()}，观测图标 ${observed.size}，对齐 ${alignment.pairCount} 对")
-            input.tapNative(click.first.roundToInt(), click.second.roundToInt())
-            confirmTeleport()
-            waitUntilLoaded()
-            return Point2f(target.x.toFloat(), target.y.toFloat())
+            val x = click.first.roundToInt()
+            val y = click.second.roundToInt()
+            log("传送点点击：$x,$y，观测图标 ${observed.size}，对齐 ${alignment.pairCount} 对")
+            tapTeleport(x, y, "传送点")
         } finally {
             frame.bgr.release()
         }
+        confirmTeleport(cursor, target)
+        waitUntilLoaded(cursor)
+        input.releaseAll()
+        runtime.checkActive()
+        return Point2f(target.x.toFloat(), target.y.toFloat())
     }
 
     /** 来源：BGI `OpenBigMapUi` / `TryToOpenBigMapUi`：先松开所有触点，已在大地图就不再点。 */
@@ -301,9 +312,11 @@ class MapTeleport(
         return plan.sentX to plan.sentY
     }
 
+    private fun mapFor(mapName: String) = sceneMap ?: MapManager.getMap(mapName, MapManager.DEFAULT_MATCHING_METHOD)
+
     /** 大地图视野矩形，2048 级别图像坐标。点击位置按 BGI `ConvertToGameRegionPosition` 比例投影。 */
     private inner class BigMapView(val x: Double, val y: Double, val width: Double, val height: Double, mapName: String) {
-        private val map = MapManager.getMap(mapName, MapManager.DEFAULT_MATCHING_METHOD)
+        private val map = mapFor(mapName)
 
         fun project(gameX: Double, gameY: Double): Pair<Double, Double> {
             val pic = map.convertGenshinMapCoordinatesToImageCoordinates(Point2f(gameX.toFloat(), gameY.toFloat()))
@@ -320,7 +333,7 @@ class MapTeleport(
         val grey = Mat()
         try {
             Imgproc.cvtColor(scaled, grey, Imgproc.COLOR_BGR2GRAY)
-            val rect = MapManager.getMap(mapName, MapManager.DEFAULT_MATCHING_METHOD).getBigMapRect(grey)
+            val rect = mapFor(mapName).getBigMapRect(grey)
             if (rect.width <= 0 || rect.height <= 0) return null
             val s = TeyvatMap.BIG_MAP_256_SCALE_TO_2048.toDouble()
             return BigMapView(rect.x * s, rect.y * s, rect.width * s, rect.height * s, mapName)
@@ -341,7 +354,7 @@ class MapTeleport(
         val grey = Mat()
         try {
             Imgproc.cvtColor(scaled, grey, Imgproc.COLOR_BGR2GRAY)
-            val map = MapManager.getMap(mapName, MapManager.DEFAULT_MATCHING_METHOD)
+            val map = mapFor(mapName)
             val center256 = if (expected != null) {
                 map.getBigMapPosition(grey, map.convertGenshinMapCoordinatesToImageCoordinates(expected))
             } else {
@@ -375,15 +388,47 @@ class MapTeleport(
         throw HandledException("没有识别到大地图缩放滑块，无法确认缩放等级")
     }
 
+    private fun tapTeleport(x: Int, y: Int, label: String) {
+        if (x !in 0 until screenWidth || y !in 0 until screenHeight) {
+            throw TeleportAbortException("${label}点击坐标越界")
+        }
+        runtime.checkActive()
+        if (!input.tapNative(x, y).succeeded) throw TeleportAbortException("${label}点击结果不明")
+    }
+
+    private class TeleportFrames(initial: CapturedBgrFrame) {
+        private val session = initial.sessionId
+        private var sequence = initial.sequence
+
+        fun accept(frame: CapturedBgrFrame): Boolean {
+            if (frame.sessionId != session) throw RouteAbortException("传送期间屏幕共享会话已变更")
+            if (frame.sequence <= sequence) return false
+            sequence = frame.sequence
+            return true
+        }
+    }
+
     /** 点到传送图标后等面板，再点传送按钮。来源：BGI `WaitForTeleportPanelAndConfirm`。 */
-    private fun confirmTeleport() {
+    private fun confirmTeleport(cursor: TeleportFrames, target: TpPoint) {
+        val expected = TpCatalog.normalizeCandidate(target.name)
         runtime.delay(200)
         repeat(CONFIRM_ATTEMPTS) {
             val frame = runtime.nextFrame(200) ?: return@repeat
             try {
+                if (!cursor.accept(frame)) return@repeat
                 val button = bigMap.teleportButton(frame.bgr)
                 if (button != null) {
-                    input.tapNative(button.first, button.second)
+                    val identity = bigMap.teleportIdentity(frame.bgr)
+                    val name = TpCatalog.normalizeCandidate(identity?.name.orEmpty())
+                    val type = identity?.type.orEmpty().trim()
+                    if ((name.isNotEmpty() && expected.isNotEmpty() && name != expected) ||
+                        (type.isNotEmpty() && target.type.isNotBlank() && type != target.type)
+                    ) {
+                        throw TeleportAbortException("传送面板与目标不符")
+                    }
+                    input.releaseAll()
+                    tapTeleport(button.first, button.second, "传送按钮")
+                    log("传送请求已确认")
                     runtime.delay(30)
                     return
                 }
@@ -399,26 +444,24 @@ class MapTeleport(
      * 传送按钮点下去以后，先离开大地图，再连续看到主界面。
      * 来源：BGI 等加载，最多 600 次、每次 100 ms。
      */
-    private fun waitUntilLoaded() {
-        var leftMap = false
+    private fun waitUntilLoaded(cursor: TeleportFrames) {
         var worldStreak = 0
         repeat(LOAD_POLLS) {
             runtime.delay(100)
             val frame = runtime.nextFrame(200) ?: return@repeat
             try {
-                val world = bigMap.isWorldUi(frame.bgr)
-                if (!bigMap.isOpen(frame.bgr)) leftMap = true
-                if (leftMap && world) {
-                    worldStreak++
-                    if (worldStreak >= 2) return
-                } else {
+                if (!cursor.accept(frame)) return@repeat
+                if (bigMap.isOpen(frame.bgr) || !bigMap.isWorldUi(frame.bgr)) {
                     worldStreak = 0
+                } else if (++worldStreak == 2) {
+                    log("传送完成，已连续确认主界面")
+                    return
                 }
             } finally {
                 frame.bgr.release()
             }
         }
-        throw HandledException("传送后没有回到主界面")
+        throw TeleportAbortException("传送加载超时，未确认回到主界面")
     }
 
     private fun isBigMapOpen(): Boolean {
@@ -455,7 +498,12 @@ class MapTeleport(
     }
 }
 
+data class TeleportIdentity(val name: String? = null, val type: String? = null)
+
 interface BigMapUi {
+    /** 仅返回明确识别的目标信息，名称、类型未标定时保持未知。 */
+    fun teleportIdentity(frame: Mat): TeleportIdentity? = null
+
     fun isOpen(frame: Mat): Boolean
     /** 地图内的地区选择名单，仍属于大地图，但需要先选择地区才能拖图。 */
     fun isRegionPanelOpen(frame: Mat): Boolean = false

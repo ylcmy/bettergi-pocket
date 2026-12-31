@@ -99,7 +99,7 @@ object TpCatalog {
         return best
     }
 
-    private fun normalizeCandidate(text: String): String {
+    internal fun normalizeCandidate(text: String): String {
         return text.filterNot { it.isWhitespace() || it == '-' || it == '－' || it == '·' }
     }
 }

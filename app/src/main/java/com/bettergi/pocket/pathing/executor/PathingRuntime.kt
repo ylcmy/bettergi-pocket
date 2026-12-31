@@ -83,6 +83,12 @@ class PathingRuntime(
     internal fun isLatestFrame(frame: CapturedBgrFrame): Boolean =
         frame.sessionId == lastSessionId && frame.sequence == lastSequence
 
+    /** 耗时识别后、提交操作前立即复核，不等周期轮询。 */
+    fun checkActive() {
+        stopCheckedOnce = false
+        checkCancelled()
+    }
+
     private fun checkCancelled() {
         val check = stopCheck
         if (!cancelled && check != null) {
