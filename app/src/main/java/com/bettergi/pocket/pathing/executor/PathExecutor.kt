@@ -221,7 +221,7 @@ class PathExecutor(
     }
 
     private fun guardedTurn(waypoint: WaypointForTrack): Float? {
-        val guarded = nextGuardedFrame()
+        val guarded = routeGuard.nextGuardedFrame()
         val miniMap = locator.extract(guarded.frame.bgr)
         try {
             if (guarded.yielded) previousPosition = null
@@ -294,7 +294,7 @@ class PathExecutor(
             position = Point2f.DEFAULT
         }
         while (true) {
-            val guarded = reviewed ?: nextGuardedFrame()
+            val guarded = reviewed ?: routeGuard.nextGuardedFrame()
             reviewed = null
             val screen = guarded.frame
             val miniMap = locator.extract(screen.bgr)
@@ -508,7 +508,7 @@ class PathExecutor(
                 log("卡死回退超时，停止移动")
                 return false
             }
-            val guarded = nextGuardedFrame()
+            val guarded = routeGuard.nextGuardedFrame()
             val miniMap = locator.extract(guarded.frame.bgr)
             var ready = false
             try {
@@ -556,7 +556,7 @@ class PathExecutor(
                     log("精确接近超时")
                     break
                 }
-                val guarded = nextGuardedFrame()
+                val guarded = routeGuard.nextGuardedFrame()
                 val miniMap = locator.extract(guarded.frame.bgr)
                 var move = false
                 try {
@@ -671,12 +671,6 @@ class PathExecutor(
         runtime.delay(300)
     }
 
-    private fun nextGuardedFrame(): GuardedFrame {
-        val frame = runtime.nextFrame(LocationReport.FRESH_FRAME_TIMEOUT_MS)
-            ?: throw RouteAbortException("取帧失败，地图追踪已终止。")
-        return routeGuard.guard(frame)
-    }
-
     private fun <T> withWaypointWorld(waypoint: WaypointForTrack, block: () -> T): T {
         val guarded = checkWaypointWorld(waypoint)
         return try {
@@ -687,7 +681,7 @@ class PathExecutor(
     }
 
     private fun checkWaypointWorld(waypoint: WaypointForTrack): GuardedFrame {
-        val guarded = nextGuardedFrame()
+        val guarded = routeGuard.nextGuardedFrame()
         if (!guarded.yielded) return guarded
         try {
             val miniMap = locator.extract(guarded.frame.bgr)
@@ -798,7 +792,7 @@ class PathExecutor(
 
     /** 卡死脱困用的原始定位，不走识别失败兜底（BGI `TrapEscaper` 直接调 `Navigation.GetPosition`）。 */
     private fun recoveryPosition(waypoint: WaypointForTrack): Point2f {
-        val guarded = nextGuardedFrame()
+        val guarded = routeGuard.nextGuardedFrame()
         val miniMap = locator.extract(guarded.frame.bgr)
         return try {
             if (guarded.yielded) previousPosition = null

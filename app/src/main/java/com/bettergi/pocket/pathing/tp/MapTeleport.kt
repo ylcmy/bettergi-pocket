@@ -223,7 +223,7 @@ class MapTeleport(
                 val region = bigMap.isRegionPanelOpen(frame.bgr)
                 if (region && regionTapped) continue
                 val close = bigMap.mapCloseButton(frame.bgr) ?: continue
-                    runtime.checkActive()
+                runtime.checkActive()
                 if (!input.tapNative(close.first, close.second).succeeded) {
                     throw RouteAbortException("关闭地图点击失败，地图追踪已终止。")
                 }

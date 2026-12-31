@@ -68,7 +68,7 @@ class PhoneHud(
 
     override fun isOpen(frame: Mat): Boolean = isInBigMap(frame)
 
-    override fun isRegionPanelOpen(frame: Mat): Boolean = regionPanelClose(frame) != null
+    override fun isRegionPanelOpen(frame: Mat): Boolean = regionTitleHit(frame) != null
 
     override fun observedIcons(frame: Mat): List<MapIcon> = withGray(frame) { gray ->
         val icons = ArrayList<MapIcon>()

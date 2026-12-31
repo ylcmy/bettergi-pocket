@@ -62,6 +62,8 @@ class PhoneMapTemplateTest {
                 val roi = frame.submat(Rect(x, y, icon.cols(), icon.rows()))
                 try { icon.copyTo(roi) } finally { roi.release() }
                 assertTrue(hud.isInBigMap(frame))
+                assertTrue(hud.isOpen(frame))
+                assertEquals(icon === templates[8], hud.isRegionPanelOpen(frame))
                 assertEquals(icon === templates[1], hud.mapCloseButton(frame) != null)
                 assertNull(hud.anomalyCloseTarget(frame))
             }

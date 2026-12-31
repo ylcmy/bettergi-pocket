@@ -125,11 +125,25 @@ class PathExecutorRouteYieldTest {
     }
 
     @Test
-    fun `route pickup runs with unavailable recognizers and no realtime pick switch`() {
+    fun `missing HUD templates abort before any route action`() {
+        val h = Harness(List(12) { FrameState(atTarget = true) }, overrideVision = UnavailablePathingVision)
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertEquals(listOf("revoke"), h.events.filterNot { it == "releaseAllAndWait" })
+    }
+
+    @Test
+    fun `first guarded frame rejects a replacement capture session before route input`() {
+        val h = Harness(listOf(FrameState()) + List(15) { FrameState(session = 2, atTarget = true) })
+        h.runtime.nextFrame(500)!!.bgr.release()
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertEquals(listOf("revoke"), h.events.filterNot { it == "releaseAllAndWait" })
+    }
+
+    @Test
+    fun `route pickup runs on confirmed main UI without realtime pick switch`() {
         val harness = Harness(
             listOf(FrameState(mainUi = true), FrameState(mainUi = true, atTarget = true)) +
                 List(10) { FrameState(mainUi = true, atTarget = true) },
-            overrideVision = UnavailablePathingVision,
         )
 
         val result = harness.executor.execute(harness.route)

@@ -52,7 +52,7 @@ interface PathingVision {
 
 object UnavailablePathingVision : PathingVision {
     override fun motionStatus(frame: Mat) = MotionStatus.Unknown
-    override fun isInMainUi(frame: Mat) = true
+    override fun isInMainUi(frame: Mat) = false
     override fun isInBigMap(frame: Mat) = false
     override fun inDialogue(frame: Mat) = false
     override fun lastDialogueOption(frame: Mat) = null
