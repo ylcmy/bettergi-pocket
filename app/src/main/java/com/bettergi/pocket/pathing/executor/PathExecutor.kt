@@ -3,6 +3,7 @@ package com.bettergi.pocket.pathing.executor
 import android.os.SystemClock
 import com.bettergi.pocket.capture.CapturedBgrFrame
 import com.bettergi.pocket.input.DispatchReceipt
+import com.bettergi.pocket.input.GadgetTap
 import com.bettergi.pocket.pathing.GameButton
 import com.bettergi.pocket.pathing.common.Point2f
 import com.bettergi.pocket.pathing.input.CameraControl
@@ -741,16 +742,24 @@ class PathExecutor(
         }
         if (!vision.gadgetAvailable || !vision.motionAvailable) return log("小道具未标定，跳过")
         val ground = GroundConfirmation()
-        val state = readGadget(waypoint, ground, deadline = deadline)
+        val (state, validThrough) = readGadget(waypoint, ground, deadline = deadline)
         if (state != GadgetState.Ready) return log("小道具状态 $state，跳过")
         checkGadgetPermit()
-        if (deadline != null && nowMs() >= deadline) return log("小道具等待超时，跳过")
-        val dispatched = dispatchGadget(requests) ?: return log("小道具未派发")
+        val dispatched = dispatchGadget(validThrough, requests) ?: return log("小道具未派发")
         input.releaseAll()
         checkGadgetPermit()
-        val confirmed = readGadget(waypoint, ground, dispatched) is GadgetState.Cooling
+        val confirmed = readGadget(waypoint, ground, dispatched).state is GadgetState.Cooling
         log(if (confirmed) "小道具生效已确认" else "小道具生效未确认")
     }
+
+    private data class GadgetReading(val state: GadgetState, val validThrough: Long)
+
+    // 帧龄 500 ms 仍有效，点位截止毫秒已失效。
+    private fun gadgetValidThrough(frame: CapturedBgrFrame, deadline: Long? = null) =
+        minOf(frame.arrivalElapsedMs + 500L, deadline?.minus(1L) ?: Long.MAX_VALUE)
+
+    private fun freshGadget(frame: CapturedBgrFrame, validThrough: Long) =
+        runtime.isLatestFrame(frame) && nowMs() in frame.arrivalElapsedMs..validThrough
 
     private fun timedGadget(frame: CapturedBgrFrame, confirmedGround: Boolean) {
         val interval = settings.useGadgetIntervalMs
@@ -760,31 +769,33 @@ class PathExecutor(
         fun skip(reason: String) {
             if (gadgetSkipReasons.add(reason)) log("定时小道具$reason，跳过")
         }
-        fun fresh() = runtime.isLatestFrame(frame) && nowMs() - frame.arrivalElapsedMs in 0L..500L
+        val validThrough = gadgetValidThrough(frame)
 
         if (!vision.motionAvailable || !vision.gadgetAvailable) return skip("未标定")
         if (!confirmedGround) return skip("未确认地面")
         checkGadgetPermit()
-        if (!fresh()) return skip("画面过期")
+        if (!freshGadget(frame, validThrough)) return skip("画面过期")
         if (vision.isCookingPage(frame.bgr) || vision.calibratedCloseControl(frame.bgr) != null) {
             checkGadgetPermit()
             return skip("页面冲突")
         }
         val state = vision.gadgetEvidence(frame.bgr).state()
         checkGadgetPermit()
-        if (!fresh()) return skip("画面过期")
+        if (!freshGadget(frame, validThrough)) return skip("画面过期")
         when (state) {
-            GadgetState.Ready -> dispatchGadget() ?: skip("未派发")
+            GadgetState.Ready -> dispatchGadget(validThrough) ?: skip("未派发")
             is GadgetState.Cooling -> skip("冷却中")
             GadgetState.Unequipped -> skip("未装备")
             GadgetState.Unknown -> skip("状态未知")
         }
     }
 
-    private fun dispatchGadget(requests: MutableSet<Int>? = null): Long? {
+    private fun dispatchGadget(validThrough: Long, requests: MutableSet<Int>? = null): Long? {
+        if (nowMs() > validThrough) return null
         if (requests != null && !requests.add(activePoint)) return null
+        val gadget = GadgetTap(validThrough)
         val receipt = try {
-            input.tapGadget()
+            input.tapGadget(gadget)
         } catch (error: Exception) {
             if (error is InterruptedException) Thread.currentThread().interrupt()
             DispatchReceipt.UNKNOWN
@@ -800,7 +811,10 @@ class PathExecutor(
             }
             DispatchReceipt.ACCEPTED -> Unit
         }
-        val dispatched = nowMs()
+        val dispatched = gadget.dispatchedAtMs ?: run {
+            input.revokeOrFail()
+            throw RouteAbortException("小道具派发时间不明")
+        }
         lastGadgetAtMs = dispatched
         checkGadgetPermit()
         return dispatched
@@ -811,12 +825,8 @@ class PathExecutor(
         ground: GroundConfirmation,
         dispatched: Long? = null,
         deadline: Long? = null,
-    ): GadgetState {
-        fun fresh(frame: CapturedBgrFrame): Boolean {
-            val now = nowMs()
-            return runtime.isLatestFrame(frame) && now - frame.arrivalElapsedMs in 0L..500L &&
-                (deadline == null || now < deadline) && (dispatched == null || now - dispatched <= 500)
-        }
+    ): GadgetReading {
+        val unknown = GadgetReading(GadgetState.Unknown, -1L)
 
         var confirmingZero = false
         var previous: BigDecimal? = null
@@ -840,39 +850,40 @@ class PathExecutor(
                 deadline != null -> minOf(500L, deadline - nowMs())
                 else -> 500L
             }
-            if (timeout <= 0) return GadgetState.Unknown
-            val guarded = routeGuard.nextGuardedFrame(timeout, allowTimeout = true) ?: return GadgetState.Unknown
+            if (timeout <= 0) return unknown
+            val guarded = routeGuard.nextGuardedFrame(timeout, allowTimeout = true) ?: return unknown
             // 预算耗尽只禁止使用道具，不能跳过让行后的路线重定位。
             val expired = deadline != null && nowMs() >= deadline
             val frame = checkWaypointWorld(waypoint, guarded).frame
             try {
                 checkGadgetPermit()
-                if (expired) return GadgetState.Unknown
+                if (expired) return unknown
                 if (guarded.yielded) {
-                    if (deadline == null) return GadgetState.Unknown
+                    if (deadline == null) return unknown
                     ground.invalidate()
                     confirmingZero = false
                     previous = null
                     wakeAt = 0L
                 }
-                if (!fresh(frame) || vision.isCookingPage(frame.bgr) ||
-                    vision.calibratedCloseControl(frame.bgr) != null) return GadgetState.Unknown
+                val validThrough = minOf(gadgetValidThrough(frame, deadline), dispatched?.plus(500L) ?: Long.MAX_VALUE)
+                if (!freshGadget(frame, validThrough) || vision.isCookingPage(frame.bgr) ||
+                    vision.calibratedCloseControl(frame.bgr) != null) return unknown
                 val confirmed = ground.observe(frame, vision)
-                if (ground.status != MotionStatus.Ground) return GadgetState.Unknown
+                if (ground.status != MotionStatus.Ground) return unknown
                 if (!confirmed || frame.arrivalElapsedMs < wakeAt ||
                     dispatched != null && frame.arrivalElapsedMs < dispatched) continue
                 checkGadgetPermit()
                 val evidence = vision.gadgetEvidence(frame.bgr)
                 checkGadgetPermit()
-                if (!fresh(frame)) return GadgetState.Unknown
+                if (!freshGadget(frame, validThrough)) return unknown
                 val state = evidence.state()
                 if (dispatched != null && state !is GadgetState.Cooling) continue
                 if (state is GadgetState.Cooling && deadline != null) {
                     val now = nowMs()
                     val remaining = deadline - now
-                    val display = checkNotNull(evidence.ocr).trim().replace(',', '.').toBigDecimal()
+                    val display = checkNotNull(evidence.displaySeconds)
                     val cooldown = display.movePointRight(3)
-                    if (cooldown > remaining.toBigDecimal() || waits >= 2) return state
+                    if (cooldown > remaining.toBigDecimal() || waits >= 2) return GadgetReading(state, validThrough)
                     val first = previous
                     if (first == null) {
                         previous = display
@@ -884,7 +895,7 @@ class PathExecutor(
                         // 两次显示各有半个末位的舍入误差，保留 OCR 末尾的零。
                         val error = (first - display - elapsed).abs()
                         if (elapsed.signum() <= 0 || display >= first ||
-                            error + error > first.ulp() + display.ulp()) return GadgetState.Unknown
+                            error + error > first.ulp() + display.ulp()) return unknown
                         waits++
                         previous = null
                         ground.invalidate()
@@ -892,7 +903,7 @@ class PathExecutor(
                     }
                     continue
                 }
-                if (!evidence.needsConfirmation || confirmingZero) return state
+                if (!evidence.needsConfirmation || confirmingZero) return GadgetReading(state, validThrough)
                 confirmingZero = true
             } finally {
                 frame.bgr.release()

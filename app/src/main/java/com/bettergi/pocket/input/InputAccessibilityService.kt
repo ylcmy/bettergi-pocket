@@ -596,6 +596,8 @@ class InputAccessibilityService : AccessibilityService() {
         private const val KEY_X2 = "x2"
         private const val KEY_Y2 = "y2"
         private const val KEY_ID = "id"
+        private const val KEY_GADGET_THROUGH = "gadgetThrough"
+        private const val KEY_GADGET_AT = "gadgetAt"
         private const val KEY_DURATION = "duration"
         private const val KEY_OK = "ok"
         private const val KEY_CAPTURE_SESSION_ID = "capture_session_id"
@@ -1082,14 +1084,20 @@ class InputAccessibilityService : AccessibilityService() {
                 METHOD_BUTTON_UP -> handleDispatch(extras) { composer, permit ->
                     composer.buttonUp(permit, extras.string(KEY_ID))
                 }
-                METHOD_TAP -> handleDispatchWithEnvelope(extras) { composer, permit, envelope ->
-                    composer.tap(
-                        permit,
-                        extras.int(KEY_X),
-                        extras.int(KEY_Y),
-                        extras.long(KEY_DURATION, 50L),
-                        envelope,
-                    )
+                METHOD_TAP -> {
+                    val gadget = if (extras?.containsKey(KEY_GADGET_THROUGH) == true) {
+                        GadgetTap(extras.getLong(KEY_GADGET_THROUGH, -1L))
+                    } else null
+                    handleDispatchWithEnvelope(extras) { composer, permit, envelope ->
+                        composer.tap(
+                            permit,
+                            extras.int(KEY_X),
+                            extras.int(KEY_Y),
+                            extras.long(KEY_DURATION, 50L),
+                            envelope,
+                            gadget,
+                        )
+                    }.apply { gadget?.dispatchedAtMs?.let { putLong(KEY_GADGET_AT, it) } }
                 }
                 METHOD_SWIPE -> handleDispatch(extras) { composer, permit ->
                     composer.swipe(
@@ -1222,13 +1230,15 @@ class InputAccessibilityService : AccessibilityService() {
             y: Int,
             durationMs: Long,
             envelope: RealtimeActionEnvelope? = null,
+            gadget: GadgetTap? = null,
         ): DispatchReceipt {
             val extras = pointBundle(x, y).apply {
                 putLong(KEY_DURATION, durationMs)
+                if (gadget != null) putLong(KEY_GADGET_THROUGH, gadget.validThroughMs)
                 if (envelope != null) putRealtimeActionEnvelope(envelope)
             }
-            return dispatchCall(permit, METHOD_TAP, extras, envelope) { composer, granted, requested ->
-                composer.tap(granted, x, y, durationMs, requested)
+            return dispatchCall(permit, METHOD_TAP, extras, envelope, gadget) { composer, granted, requested ->
+                composer.tap(granted, x, y, durationMs, requested, gadget)
             }
         }
 
@@ -1434,6 +1444,7 @@ class InputAccessibilityService : AccessibilityService() {
             method: String,
             extras: Bundle,
             envelope: RealtimeActionEnvelope?,
+            gadget: GadgetTap? = null,
             local: (GestureComposer, InputPermit, RealtimeActionEnvelope?) -> DispatchReceipt,
         ): DispatchReceipt {
             extras.putString(KEY_CONNECTION_ID, permit.connectionId)
@@ -1464,7 +1475,11 @@ class InputAccessibilityService : AccessibilityService() {
                 }
             }
             val receipt = parseReceipt(bundle?.getString(KEY_RECEIPT))
-            if (bundle == null || receipt == null) {
+            if (gadget != null && receipt == DispatchReceipt.ACCEPTED) {
+                gadget.dispatchedAtMs = bundle.long(KEY_GADGET_AT, -1L).takeIf { it in 0L..gadget.validThroughMs }
+            }
+            if (bundle == null || receipt == null ||
+                (gadget != null && receipt == DispatchReceipt.ACCEPTED && gadget.dispatchedAtMs == null)) {
                 reportUnknown(permit, "手势派发结果未知")
                 return DispatchReceipt.UNKNOWN
             }

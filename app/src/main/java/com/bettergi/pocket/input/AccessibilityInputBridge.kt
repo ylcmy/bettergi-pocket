@@ -35,7 +35,7 @@ internal object AccessibilityInputBridge : InputBridge {
     ): DispatchReceipt {
         return when (gesture) {
             is InputGesture.Tap ->
-                InputAccessibilityService.tap(permit, gesture.x, gesture.y, gesture.durationMs, envelope)
+                InputAccessibilityService.tap(permit, gesture.x, gesture.y, gesture.durationMs, envelope, gesture.gadget)
             is InputGesture.PadHold ->
                 if (envelope == null) InputAccessibilityService.padHold(permit, gesture.x, gesture.y)
                 else DispatchReceipt.NOT_ACCEPTED

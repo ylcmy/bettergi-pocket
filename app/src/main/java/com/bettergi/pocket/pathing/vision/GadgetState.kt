@@ -14,18 +14,20 @@ data class GadgetEvidence(
     // null 表示没有倒计时区域，空字符串表示尝试读取但未识别。
     val ocr: String? = null,
 ) {
-    private val seconds = ocr?.trim()?.takeIf { NUMBER.matches(it) }?.replace(',', '.')?.toDoubleOrNull()
-    val needsConfirmation get() = equipped && !emptySlot && seconds == 0.0
+    internal val displaySeconds = ocr?.trim()?.takeIf { NUMBER.matches(it) }?.replace(',', '.')?.toBigDecimalOrNull()
+    val needsConfirmation get() = equipped && !emptySlot && displaySeconds?.signum() == 0
 
     fun state(): GadgetState = when {
         emptySlot && !equipped && !available && ocr == null -> GadgetState.Unequipped
         emptySlot || !equipped -> GadgetState.Unknown
         available && ocr == null -> GadgetState.Ready
-        !available && seconds != null && seconds > 0 && seconds <= 100 -> GadgetState.Cooling(seconds)
+        !available && displaySeconds != null && displaySeconds <= MAX_SECONDS && displaySeconds.toDouble() > 0 ->
+            GadgetState.Cooling(displaySeconds.toDouble())
         else -> GadgetState.Unknown
     }
 
     private companion object {
+        val MAX_SECONDS = 100.toBigDecimal()
         val NUMBER = Regex("[0-9]+([.,][0-9]+)?")
     }
 }

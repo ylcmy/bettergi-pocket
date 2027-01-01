@@ -3,6 +3,7 @@ package com.bettergi.pocket.pathing.input
 import android.os.Handler
 import android.os.Looper
 import com.bettergi.pocket.input.DispatchReceipt
+import com.bettergi.pocket.input.GadgetTap
 import com.bettergi.pocket.overlay.OverlayWindowController
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -121,10 +122,10 @@ class PassthroughTouchClient internal constructor(
     override fun tap(x: Int, y: Int, durationMs: Long): Boolean =
         withTapPassthrough(x, y, durationMs) { delegate.tap(x, y, durationMs) }
 
-    override fun tapReceipt(x: Int, y: Int, durationMs: Long): DispatchReceipt {
+    override fun tapReceipt(x: Int, y: Int, durationMs: Long, gadget: GadgetTap?): DispatchReceipt {
         var receipt = DispatchReceipt.NOT_ACCEPTED
         withTapPassthrough(x, y, durationMs) {
-            receipt = delegate.tapReceipt(x, y, durationMs)
+            receipt = delegate.tapReceipt(x, y, durationMs, gadget)
             receipt == DispatchReceipt.ACCEPTED
         }
         return receipt
