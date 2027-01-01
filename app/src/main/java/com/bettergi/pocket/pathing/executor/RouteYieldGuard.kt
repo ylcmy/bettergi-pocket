@@ -131,24 +131,30 @@ internal class RouteYieldGuard(
 
     private fun confirmTarget(expected: AnomalyCloseTarget, previous: AnomalyCloseTarget?): AnomalyCloseTarget {
         val releasedAt = nowMs()
-        fun readTarget(earliest: Long): Pair<AnomalyCloseTarget, Long> {
-            val frame = nextFrame("确认异常界面时")
-            try {
-                val target = observe(frame.bgr).closeTarget
-                if (frame.arrivalElapsedMs !in earliest..nowMs() || target == null ||
-                    !expected.sameRegion(target) || previous?.sameRegion(target) == true
-                ) {
-                    throw RouteAbortException("异常关闭目标无法确认，地图追踪已终止。")
+        fun readTarget(earliest: Long, first: AnomalyCloseTarget? = null): Pair<AnomalyCloseTarget, Long> {
+            val deadline = nowMs() + LocationReport.FRESH_FRAME_TIMEOUT_MS
+            while (true) {
+                val remaining = deadline - nowMs()
+                if (remaining <= 0) break
+                val frame = nextFrame("确认异常界面时", remaining)
+                try {
+                    val now = nowMs()
+                    if (now > deadline || frame.arrivalElapsedMs > now) break
+                    val target = observe(frame.bgr).closeTarget ?: break
+                    if (!expected.sameRegion(target) || previous?.sameRegion(target) == true ||
+                        first?.sameRegion(target) == false
+                    ) break
+                    if (frame.arrivalElapsedMs >= earliest) return target to frame.arrivalElapsedMs
+                } finally {
+                    frame.bgr.release()
                 }
-                return target to frame.arrivalElapsedMs
-            } finally {
-                frame.bgr.release()
+                runtime.delay(minOf(LocationReport.FRAME_INTERVAL_MS, deadline - nowMs()))
             }
+            throw RouteAbortException("异常关闭目标无法确认，地图追踪已终止。")
         }
         val (first, arrival) = readTarget(releasedAt + 1)
         runtime.delay(CONFIRM_MS)
-        val (second) = readTarget(arrival + CONFIRM_MS)
-        if (!first.sameRegion(second)) throw RouteAbortException("异常关闭目标不稳定，地图追踪已终止。")
+        val (second) = readTarget(arrival + CONFIRM_MS, first)
         return second
     }
 
