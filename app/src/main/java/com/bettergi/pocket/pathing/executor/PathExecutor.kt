@@ -62,15 +62,12 @@ class PathExecutor(
     private val routeGuard = RouteYieldGuard(runtime, input, vision, log, nowMs)
 
     private var inTrap = 0
-    private var skipping = false
-    private var resumeSegment = -1
     private var resumePoint = -1
     private var activePoint = 0
     private var activeWaypoint: WaypointForTrack? = null
     private var previousPosition: Point2f? = null
     private var lastTakeoffMs: Long? = null
-    var lastGadgetAtMs: Long? = null
-        private set
+    internal val lastGadgetAtMs get() = runtime.lastGadgetAtMs
     private val gadgetSkipReasons = mutableSetOf<String>()
     private var lastPickupAtMs = 0L
     private var pickupWarned = false
@@ -123,6 +120,7 @@ class PathExecutor(
         var firstFailure: String? = null
         for (segmentIndex in segments.indices) {
             routeGuard.beginSegment()
+            resumePoint = -1
             val gadgetRequests = mutableSetOf<Int>()
             var completed = false
             var segmentError: String? = null
@@ -139,7 +137,6 @@ class PathExecutor(
                         activePoint = pointIndex
                         val waypoint = segment[pointIndex]
                         activeWaypoint = waypoint
-                        closeSkipIfResumed(segmentIndex, pointIndex)
                         input.withReleasedInput {
                             if (waypoint.kind == WaypointKind.Teleport) {
                                 if (segmentIndex > 0) {
@@ -151,6 +148,7 @@ class PathExecutor(
                                     if (!noDelay) runtime.delay(1000)
                                 }
                                 withWaypointWorld(waypoint) { teleportTo(waypoint, map) }
+                                closeSkipIfResumed(pointIndex)
                             } else {
                                 if (party != null) {
                                     withWaypointWorld(waypoint) { party.prepare(routeActions) }
@@ -169,7 +167,8 @@ class PathExecutor(
                                     moveCloseTo(waypoint)
                                     pickup(waypoint)
                                 }
-                                if (!waypoint.actionCode.isNullOrBlank() && !skipping) {
+                                closeSkipIfResumed(pointIndex)
+                                if (!waypoint.actionCode.isNullOrBlank() && resumePoint < 0) {
                                     afterMove(waypoint, gadgetRequests)
                                 }
                             }
@@ -192,11 +191,11 @@ class PathExecutor(
                     break
                 } catch (e: RetryNoCountException) {
                     segmentError = e.message
-                    startSkip(segmentIndex, activePoint)
+                    startSkip()
                     log(e.message ?: "重试")
                 } catch (e: RetryException) {
                     segmentError = e.message
-                    startSkip(segmentIndex, activePoint)
+                    startSkip()
                     log(e.message ?: "重试")
                     attempt++
                 } finally {
@@ -564,7 +563,7 @@ class PathExecutor(
                         }
                     }
                 }
-                if (!skipping && waypoint.action != PathAction.UseGadget && sample.reliable &&
+                if (resumePoint < 0 && waypoint.action != PathAction.UseGadget && sample.reliable &&
                     guarded.observation.scene == RouteScene.World && runtime.isLatestFrame(screen)) {
                     timedGadget(screen, confirmedGround)
                 }
@@ -801,7 +800,7 @@ class PathExecutor(
             DispatchReceipt.ACCEPTED -> Unit
         }
         val dispatched = nowMs()
-        lastGadgetAtMs = dispatched
+        runtime.lastGadgetAtMs = dispatched
         checkGadgetPermit()
         return dispatched
     }
@@ -1096,17 +1095,15 @@ class PathExecutor(
         if (result is InputResult.Ok) lastPickupAtMs = nowMs()
     }
 
-    private fun closeSkipIfResumed(segment: Int, point: Int) {
-        if (skipping && resumeSegment == segment && point < resumePoint) return
-        if (skipping) log("已到达上次点位，地图追踪功能恢复")
-        skipping = false
+    private fun closeSkipIfResumed(point: Int) {
+        if (point != resumePoint) return
+        log("已到达上次点位，地图追踪功能恢复")
+        resumePoint = -1
     }
 
-    private fun startSkip(segment: Int, point: Int) {
+    private fun startSkip() {
         log("记录恢复点位，到达上次点位之前将跳过走路之外的操作")
-        skipping = true
-        resumeSegment = segment
-        resumePoint = point
+        resumePoint = maxOf(resumePoint, activePoint)
     }
 
     private fun format(value: Double): String = String.format(java.util.Locale.US, "%.1f", value)

@@ -29,6 +29,8 @@ class PathingRuntime(
 
     private var lastSequence = 0L
     private var lastSessionId: Long? = null
+    // 同批次的各条路线各建执行器，但共用小道具间隔。
+    internal var lastGadgetAtMs: Long? = null
     private var stopCheckedAtNs = 0L
     private var stopCheckedOnce = false
 

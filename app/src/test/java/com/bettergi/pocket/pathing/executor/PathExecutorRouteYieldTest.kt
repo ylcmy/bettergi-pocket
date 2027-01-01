@@ -1114,6 +1114,29 @@ class PathExecutorRouteYieldTest {
             h.events.filter { it.endsWith(":sprint") || it == "revoke" })
     }
 
+    @Test fun `gadget timer stays paused on the approach to a retried walking point`() {
+        val h = Harness(List(40) { FrameState(atTarget = it >= 4) }, timer = 1)
+        h.onLocate = { if (it == 1) throw RetryException("retry walking point") }
+        h.readGadget = { ready }
+        assertTrue(h.executor.execute(h.route).isSuccess)
+        assertEquals(3, h.events.count { it == "padHold" })
+        assertEquals(0, h.requests)
+    }
+
+    @Test fun `gadget timer keeps the last dispatch across route executors in the same batch`() {
+        val states = MutableList(80) { FrameState(atTarget = it >= 3) }
+        val h = Harness(states, timer = 60000)
+        h.readGadget = { ready }
+        assertTrue(h.executor.execute(h.route).isSuccess)
+        assertEquals(1, h.requests)
+        states.fill(FrameState())
+        var moves = 0
+        h.onLocate = { if (++moves == 3) h.nextFrame = FrameState(atTarget = true) }
+        assertTrue(h.newExecutor().execute(h.route).isSuccess)
+        assertEquals(4, moves)
+        assertEquals(1, h.requests)
+    }
+
     @Test fun `gadget timer checks current ground without waiting or releasing movement`() {
         val h = Harness(List(80) { FrameState(atTarget = it >= 6) }, timer = 250)
         val reads = mutableListOf<Long>()
@@ -1813,7 +1836,7 @@ class PathExecutorRouteYieldTest {
         )
         val route = PathingRoute("yield", "Teyvat", null, null, listOf(waypoint))
         private var firstSnapshot = true
-        val executor = PathExecutor(
+        val newExecutor = fun() = PathExecutor(
             party = if (guardian == null && walker == null) null else PathingParty(runtime, input, PartyRecognizer {
                 val names = if (firstSnapshot) listOf("七七", "乙", "丙") else listOf("甲", "乙", "丙")
                 firstSnapshot = false
@@ -1853,6 +1876,7 @@ class PathExecutorRouteYieldTest {
                 }
             },
         )
+        val executor = newExecutor()
     }
 
     companion object {
