@@ -214,6 +214,39 @@ class PathExecutorRouteYieldTest {
     }
 
     @Test
+    fun `close waits past cached and 199 ms frames for the matching 200 ms frame`() {
+        val popup = FrameState(mainUi = false, close = 7 to 8)
+        val h = Harness(listOf(
+            popup,
+            popup.copy(arrival = 10099),
+            popup.copy(arrival = 10101),
+            popup.copy(arrival = 10300, close = 8 to 8),
+            popup.copy(arrival = 10301, close = 9 to 8),
+        ) + List(11) { FrameState(atTarget = true) })
+
+        val result = h.executor.execute(h.route)
+
+        assertTrue(result.errorMessage, result.isSuccess)
+        assertEquals(listOf("tap:9:8"), h.events.takeWhile { it != "locate:6" }.filter { it.startsWith("tap:") })
+    }
+
+    @Test
+    fun `early frames cannot hide a repeated sequence or conflicting target or extend confirmation`() {
+        val popup = FrameState(mainUi = false, close = 7 to 8)
+        val early = popup.copy(arrival = 10300)
+        for (frames in listOf(
+            listOf(early, popup.copy(sequence = 3)),
+            listOf(early.copy(close = 80 to 8)),
+            List(6) { early },
+        )) {
+            val h = Harness(listOf(popup, popup) + frames + popup + List(11) { FrameState(atTarget = true) })
+
+            assertTrue(h.executor.execute(h.route).abortBatch)
+            assertFalse(h.events.any { it == "reopen" || it.startsWith("tap:") })
+        }
+    }
+
+    @Test
     fun `close requires two matching fresh frames after confirmed release`() {
         val popup = FrameState(mainUi = false, close = 7 to 8)
         for (pair in listOf(
