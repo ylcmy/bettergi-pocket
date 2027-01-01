@@ -64,6 +64,7 @@ class PathExecutor(
     private var activePoint = 0
     private var activeWaypoint: WaypointForTrack? = null
     private var previousPosition: Point2f? = null
+    private var lastTakeoffMs: Long? = null
     private var lastGadgetAtMs = 0L
     private var lastPickupAtMs = 0L
     private var pickupWarned = false
@@ -278,7 +279,9 @@ class PathExecutor(
         var walkPrepared = false
         var reviewed: GuardedFrame? = null
         val groundConfirmation = GroundConfirmation()
+        var unknownSince: Long? = null
         fun resetAfterYield() {
+            unknownSince = null
             groundConfirmation.invalidate()
             previousPosition = null
             history.clear()
@@ -304,8 +307,17 @@ class PathExecutor(
             try {
                 runtime.delay(0)
                 if (guarded.yielded) resetAfterYield()
-                val confirmedGround = runtime.review != null && waypoint.moveMode == MoveMode.Walk &&
-                    groundConfirmation.observe(screen, vision)
+                val confirmedGround = groundConfirmation.observe(screen, vision)
+                if (waypoint.moveMode == MoveMode.Fly) checkFlightActive()
+                if (waypoint.moveMode == MoveMode.Fly && vision.motionAvailable &&
+                    groundConfirmation.status == MotionStatus.Unknown) {
+                    val now = nowMs()
+                    val since = unknownSince ?: now
+                    unknownSince = since
+                    if (now - since > 3000L) throw RetryException("起跳时运动状态持续未知，重试路径段")
+                } else {
+                    unknownSince = null
+                }
                 if (!walkPrepared) {
                     var yielded = false
                     if (waypoint.moveMode !in listOf(MoveMode.Fly, MoveMode.Climb, MoveMode.Swim)) {
@@ -346,7 +358,10 @@ class PathExecutor(
                 if (nowMs() - started > 240_000L) {
                     throw RetryException("路径点执行超时，放弃整条路径")
                 }
-                if (!input.holdForward().succeeded) throw HandledException("摇杆手势派发失败，停止当前任务")
+                if (!input.holdForward().succeeded) {
+                    if (waypoint.moveMode == MoveMode.Fly) abortFlight("摇杆")
+                    throw HandledException("摇杆手势派发失败，停止当前任务")
+                }
                 if (extraMs > 0) extraMs += 1000
                 if (distance > 500) {
                     farCount++
@@ -440,9 +455,12 @@ class PathExecutor(
                 }
                 when (waypoint.moveMode) {
                     MoveMode.Fly -> {
-                        val status = vision.motionStatus(screen.bgr)
-                        if (status != MotionStatus.Fly) {
-                            input.tapButton(GameButton.Jump)
+                        val last = lastTakeoffMs
+                        if (confirmedGround && sample.reliable && runtime.isLatestFrame(screen) &&
+                            (last == null || nowMs() - last >= 800L)) {
+                            checkFlightActive()
+                            if (!input.tapButton(GameButton.Jump).succeeded) abortFlight("起跳")
+                            lastTakeoffMs = nowMs()
                             runtime.delay(200)
                         }
                         runtime.delay(100)
@@ -487,7 +505,8 @@ class PathExecutor(
                 val review = runtime.review
                 if (review != null) {
                     // confirmedGround 由 GroundConfirmation.observe 产出，已要求运动识别可用。
-                    val eligible = confirmedGround && sample.reliable && runtime.isLatestFrame(screen)
+                    val eligible = waypoint.moveMode == MoveMode.Walk && confirmedGround &&
+                        sample.reliable && runtime.isLatestFrame(screen)
                     reviewed = review.afterWalk(runtime, input, screen, PathingSettings.FRAME_INTERVAL_MS, eligible) {
                         groundFix(it, waypoint)
                     }
@@ -622,23 +641,57 @@ class PathExecutor(
         }
     }
 
+    private fun checkFlightActive() {
+        try {
+            runtime.checkActive()
+        } catch (e: CancellationException) {
+            input.revokeOrFail()
+            throw e
+        }
+    }
+
+    private fun abortFlight(action: String): Nothing {
+        input.revokeOrFail()
+        throw RouteAbortException("${action}触控失败，地图追踪已终止。")
+    }
+
     private fun stopFlying(waypoint: WaypointForTrack) {
-        val wait = waypoint.actionParams?.toIntOrNull()
-        if (wait != null) {
-            guardedTapButton(waypoint, GameButton.Jump)
-            runtime.delay(wait.toLong())
-            guardedTapButton(waypoint, GameButton.Jump)
-            runtime.delay(300)
+        if (!vision.motionAvailable) {
+            log("运动状态识别未接入，跳过下落攻击")
+            return
         }
-        log("动作：下落攻击")
-        guardedTapButton(waypoint, GameButton.Attack)
-        var i = 0
-        while (i < 50) {
-            if (guardedMotion(waypoint) != MotionStatus.Fly) break
-            runtime.delay(300)
-            i++
+        val deadline = nowMs() + 15_000L
+        fun remainingMs(): Long {
+            val remaining = deadline - nowMs()
+            if (remaining <= 0) throw RetryException("下落攻击超时，重试路径段")
+            return remaining
         }
-        log(if (i == 50) "动作：下落攻击 超时结束" else "动作：下落攻击 结束")
+        var previous = MotionStatus.Unknown
+        var attacked = false
+        while (true) {
+            remainingMs()
+            val guarded = checkWaypointWorld(waypoint)
+            try {
+                if (guarded.yielded) previous = MotionStatus.Unknown
+                val status = vision.motionStatus(guarded.frame.bgr)
+                checkFlightActive()
+                remainingMs()
+                if (status == previous) {
+                    when (status) {
+                        MotionStatus.Ground, MotionStatus.Climb, MotionStatus.Swim -> return
+                        MotionStatus.Fly -> if (!attacked) {
+                            if (!input.tapButton(GameButton.Attack).succeeded) abortFlight("下落攻击")
+                            attacked = true
+                        }
+                        MotionStatus.Unknown -> Unit
+                    }
+                }
+                previous = status
+            } finally {
+                guarded.frame.bgr.release()
+            }
+            runtime.delay(minOf(300L, remainingMs()))
+        }
     }
 
     private fun useGadget(waypoint: WaypointForTrack) {
@@ -704,15 +757,6 @@ class PathExecutor(
         try {
             val result = if (durationMs == null) input.tapButton(button) else input.tapButton(button, durationMs)
             if (!result.succeeded) throw HandledException("${button.id} 触控失败或按钮未标定")
-        } finally {
-            guarded.frame.bgr.release()
-        }
-    }
-
-    private fun guardedMotion(waypoint: WaypointForTrack): MotionStatus {
-        val guarded = checkWaypointWorld(waypoint)
-        return try {
-            vision.motionStatus(guarded.frame.bgr)
         } finally {
             guarded.frame.bgr.release()
         }

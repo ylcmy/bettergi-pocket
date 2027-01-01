@@ -8,10 +8,11 @@ import com.bettergi.pocket.pathing.vision.PathingVision
 internal class GroundConfirmation {
     private var session: Long? = null
     private var sequence = 0L
-    private var previousGround = false
+    var status = MotionStatus.Unknown
+        private set
 
     fun invalidate() {
-        previousGround = false
+        status = MotionStatus.Unknown
     }
 
     fun observe(frame: CapturedBgrFrame, vision: PathingVision): Boolean {
@@ -22,9 +23,8 @@ internal class GroundConfirmation {
         }
         if (frame.sequence <= sequence) return false
         sequence = frame.sequence
-        val ground = vision.motionAvailable && vision.motionStatus(frame.bgr) == MotionStatus.Ground
-        val confirmed = previousGround && ground
-        previousGround = ground
-        return confirmed
+        val previous = status
+        status = if (vision.motionAvailable) vision.motionStatus(frame.bgr) else MotionStatus.Unknown
+        return previous == MotionStatus.Ground && status == MotionStatus.Ground
     }
 }
