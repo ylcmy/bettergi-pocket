@@ -105,17 +105,141 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
     private val lower = TeleportRow("蒙德城", 820, 250, "waypoint")
     private var showList = false
     private var stable = false
+    private var rows = listOf(lower, upper)
     private var scans = 0
     override fun teleportRows(frame: Mat): List<TeleportRow> {
         check(showList && page == Page.Map)
         scans++
         onScan()
-        return listOf(lower, upper)
+        return rows
     }
 
-    override fun isTeleportRowStable(previous: TeleportRow, current: TeleportRow, elapsedMs: Long) =
-        if (stable) previous == current && elapsedMs > 0
-        else super.isTeleportRowStable(previous, current, elapsedMs)
+    override val teleportRowCalibration get() = if (stable) TeleportRowCalibration(200, 10.0) else null
+
+    @Test fun changingWinnerAtSamePositionCannotBeTapped() {
+        showList = true
+        stable = true
+        onScan = { rows = listOf(if (scans % 2 == 0) lower.copy(text = "蒙德桥") else lower) }
+        assertFalse(execute(point, point).isSuccess)
+        assertEquals(listOf(miniMap, click), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun rescoresUntilUniqueWinnerHasSettledThenTapsLatestCoordinates() {
+        showList = true
+        stable = true
+        loading = listOf(Page.World, Page.World)
+        val text = lower.copy(iconType = null)
+        var movedAt = 0L
+        onScan = {
+            if (scans == 7) movedAt = ms
+            if (scans == 8) assertTrue(ms - movedAt >= 200)
+            rows = when (scans) {
+                1 -> listOf(upper)
+                2 -> listOf(upper, lower)
+                3 -> listOf(lower.copy(iconType = "domain"))
+                4 -> listOf(text)
+                5 -> listOf(text, text.copy(y = 350))
+                6 -> listOf(text)
+                7 -> listOf(text.copy(y = 270))
+                else -> listOf(text.copy(text = "蒙德·城", y = 275))
+            }
+        }
+        assertTrue(execute(point).isSuccess)
+        assertEquals(8, scans)
+        assertEquals(listOf(miniMap, click, 820 to 275, button), taps)
+    }
+
+    private var panelAfterPolls = 0
+    private var panelPolls = 0
+
+    @Test fun persistentListExhaustsThreeVerifiedTapsWithoutOuterReplay() {
+        showList = true
+        stable = true
+        panelAfterPolls = Int.MAX_VALUE
+        val result = execute(point, point)
+        assertEquals(listOf(miniMap, click) + List(3) { 820 to 250 }, taps)
+        assertTrue(result.errorMessage.orEmpty().contains("耗尽"))
+        assertTrue(result.abortBatch)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun vanishedListCannotReopenRetryBudgetBeforeLatePanel() {
+        showList = true
+        stable = true
+        panelAfterPolls = 6
+        loading = listOf(Page.World, Page.World)
+        onScan = { rows = if (scans == 3) emptyList() else listOf(lower) }
+        assertTrue(execute(point).isSuccess)
+        assertEquals(listOf(miniMap, click, 820 to 250, button), taps)
+        assertEquals(1, writes.size)
+    }
+
+    @Test fun changedTargetOrSurroundingListEndsReselectionEvenIfOriginalReturns() {
+        showList = true
+        stable = true
+        panelAfterPolls = Int.MAX_VALUE
+        val original = listOf(lower, upper)
+        for (changed in listOf(listOf(upper), listOf(lower, upper.copy(text = "风起地")))) {
+            taps.clear()
+            scans = 0
+            onScan = { rows = if (scans in 3..4) changed else original }
+            assertTrue(execute(point, point).abortBatch)
+            assertEquals(listOf(miniMap, click, 820 to 250), taps)
+            assertTrue(writes.isEmpty())
+        }
+    }
+
+    @Test fun unknownPageAfterRowTapStopsBeforeLatePanel() {
+        showList = true
+        stable = true
+        panelAfterPolls = 3
+        onScan = { if (scans == 2) page = Page.Loading }
+        assertTrue(execute(point, point).abortBatch)
+        assertEquals(listOf(miniMap, click, 820 to 250), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun lastPollRowTapStillWaitsForFreshPanel() {
+        showList = true
+        stable = true
+        onScan = { rows = if (scans < 23) emptyList() else listOf(lower) }
+        loading = listOf(Page.World, Page.World)
+        assertTrue(execute(point).isSuccess)
+        assertEquals(listOf(miniMap, click, 820 to 250, button), taps)
+        assertEquals(1, writes.size)
+    }
+
+    @Test fun rejectedRetryEndsRouteWithoutFurtherDispatch() {
+        showList = true
+        stable = true
+        panelAfterPolls = Int.MAX_VALUE
+        failedTap = 4
+        val result = execute(point, point)
+        assertTrue(result.errorMessage.orEmpty().contains("点击"))
+        assertEquals(listOf(miniMap, click, 820 to 250, 820 to 250), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun stopDuringRetryRecognitionPreventsSecondTap() {
+        showList = true
+        stable = true
+        panelAfterPolls = Int.MAX_VALUE
+        onScan = { if (scans == 4) runtime.cancel() }
+        assertThrows(java.util.concurrent.CancellationException::class.java) { execute(point, point) }
+        assertEquals(listOf(miniMap, click, 820 to 250), taps)
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test fun repeatedFrameCannotConfirmRetryOrArrival() {
+        showList = true
+        stable = true
+        panelAfterPolls = Int.MAX_VALUE
+        onScan = { if (scans == 3) duplicateAt = 0 }
+        assertTrue(execute(point, point).abortBatch)
+        assertEquals(listOf(miniMap, click, 820 to 250), taps)
+        assertTrue(writes.isEmpty())
+    }
 
     @Test fun verifiedRowStillNeedsPanelAndConfirmedArrival() {
         showList = true
@@ -323,7 +447,10 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
     override fun zoomLevel(frame: Mat) = 2.0
     override fun observedIcons(frame: Mat) = listOf(MapIcon(960.0, 544.0, setOf("waypoint")))
     override fun teleportButton(frame: Mat): Pair<Int, Int>? {
-        if (showList && taps.last() == click) return null
+        if (showList) {
+            panelPolls++
+            if (taps.last() == click || panelPolls <= panelAfterPolls) return null
+        }
         onPanel()
         return button
     }
