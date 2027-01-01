@@ -1,5 +1,6 @@
 package com.bettergi.pocket.pathing.input
 
+import com.bettergi.pocket.input.DispatchReceipt
 import com.bettergi.pocket.pathing.GameButton
 import com.bettergi.pocket.pathing.PathingLayout
 import com.bettergi.pocket.recognition.IntRect
@@ -69,6 +70,13 @@ class GameInput(
     fun tapButton(button: GameButton, durationMs: Long = TAP_MS): InputResult {
         val point = buttonPoint(button) ?: return InputResult.NotCalibrated(button.id)
         return if (client.tap(point.first, point.second, durationMs)) InputResult.Ok else InputResult.Failed
+    }
+
+    val permitActive get() = client.permitActive
+
+    fun tapGadget(): DispatchReceipt {
+        val point = buttonPoint(GameButton.Gadget) ?: return DispatchReceipt.NOT_ACCEPTED
+        return client.tapReceipt(point.first, point.second, TAP_MS)
     }
 
     fun holdButton(button: GameButton): InputResult {

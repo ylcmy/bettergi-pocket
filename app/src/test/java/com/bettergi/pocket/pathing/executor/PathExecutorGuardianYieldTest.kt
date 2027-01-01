@@ -188,7 +188,6 @@ class PathExecutorGuardianYieldTest {
         override fun inDialogue(frame: Mat): Boolean = frames.state(frame).dialogue
         override fun lastDialogueOption(frame: Mat): Pair<Int, Int>? = null
         override fun zhongliSkillVisible(frame: Mat): Boolean = false
-        override fun gadgetCooldownSeconds(frame: Mat): Double? = null
     }
 
     private class PartyTouchClient(private val events: MutableList<String>) : TouchClient {

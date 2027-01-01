@@ -64,8 +64,6 @@ class PhoneHud(
 
     override fun zhongliSkillVisible(frame: Mat): Boolean = false
 
-    override fun gadgetCooldownSeconds(frame: Mat): Double? = null
-
     override fun isOpen(frame: Mat): Boolean = isInBigMap(frame)
 
     override fun isRegionPanelOpen(frame: Mat): Boolean = regionTitleHit(frame) != null

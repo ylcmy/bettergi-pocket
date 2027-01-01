@@ -2,6 +2,7 @@ package com.bettergi.pocket.pathing.input
 
 import android.os.Handler
 import android.os.Looper
+import com.bettergi.pocket.input.DispatchReceipt
 import com.bettergi.pocket.overlay.OverlayWindowController
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -115,17 +116,33 @@ class PassthroughTouchClient internal constructor(
         return ok
     }
 
-    override fun tap(x: Int, y: Int, durationMs: Long): Boolean {
+    override val permitActive get() = delegate.permitActive
+
+    override fun tap(x: Int, y: Int, durationMs: Long): Boolean =
+        withTapPassthrough(x, y, durationMs) { delegate.tap(x, y, durationMs) }
+
+    override fun tapReceipt(x: Int, y: Int, durationMs: Long): DispatchReceipt {
+        var receipt = DispatchReceipt.NOT_ACCEPTED
+        withTapPassthrough(x, y, durationMs) {
+            receipt = delegate.tapReceipt(x, y, durationMs)
+            receipt == DispatchReceipt.ACCEPTED
+        }
+        return receipt
+    }
+
+    private inline fun withTapPassthrough(x: Int, y: Int, durationMs: Long, tap: () -> Boolean): Boolean {
         val armed = onMain(false) { overlay.prepareArea(x, y, x, y) }
         if (armed && !main.isMain() && !awaitWindowUpdate()) {
             onMain(Unit) { overlay.restore() }
             return false
         }
-        val ok = delegate.tap(x, y, durationMs)
-        if (armed) {
-            scheduleRestore(if (ok) durationMs + RESTORE_DELAY_MS else 0L)
+        var ok = false
+        try {
+            ok = tap()
+            return ok
+        } finally {
+            if (armed) scheduleRestore(if (ok) durationMs + RESTORE_DELAY_MS else 0L)
         }
-        return ok
     }
 
     override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {

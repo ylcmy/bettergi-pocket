@@ -2,6 +2,7 @@ package com.bettergi.pocket.pathing.executor
 
 import android.os.SystemClock
 import com.bettergi.pocket.capture.CapturedBgrFrame
+import com.bettergi.pocket.input.DispatchReceipt
 import com.bettergi.pocket.pathing.GameButton
 import com.bettergi.pocket.pathing.common.Point2f
 import com.bettergi.pocket.pathing.input.CameraControl
@@ -27,6 +28,7 @@ import com.bettergi.pocket.pathing.model.WaypointKind
 import com.bettergi.pocket.pathing.navigation.Navigation
 import com.bettergi.pocket.pathing.settings.PathingSettings
 import com.bettergi.pocket.pathing.tp.PathingTeleport
+import com.bettergi.pocket.pathing.vision.GadgetState
 import com.bettergi.pocket.pathing.vision.MotionStatus
 import com.bettergi.pocket.pathing.vision.PathingVision
 import com.bettergi.pocket.pathing.party.PathingParty
@@ -66,7 +68,8 @@ class PathExecutor(
     private var activeWaypoint: WaypointForTrack? = null
     private var previousPosition: Point2f? = null
     private var lastTakeoffMs: Long? = null
-    private var lastGadgetAtMs = 0L
+    var lastGadgetAtMs: Long? = null
+        private set
     private var lastPickupAtMs = 0L
     private var pickupWarned = false
     private var routeActions: Set<PathAction> = emptySet()
@@ -117,6 +120,7 @@ class PathExecutor(
         var firstFailure: String? = null
         for (segmentIndex in segments.indices) {
             routeGuard.beginSegment()
+            val gadgetRequests = mutableSetOf<Int>()
             var completed = false
             var segmentError: String? = null
             var attempt = 0
@@ -163,7 +167,7 @@ class PathExecutor(
                                     pickup(waypoint)
                                 }
                                 if (!waypoint.actionCode.isNullOrBlank() && !skipping) {
-                                    afterMove(waypoint)
+                                    afterMove(waypoint, gadgetRequests)
                                 }
                             }
                         }
@@ -557,11 +561,6 @@ class PathExecutor(
                         }
                     }
                 }
-                if (settings.useGadgetEnabled && settings.useGadgetIntervalMs > 0 &&
-                    nowMs() - lastGadgetAtMs > settings.useGadgetIntervalMs) {
-                    input.tapButton(GameButton.Gadget)
-                    lastGadgetAtMs = nowMs()
-                }
                 if (guarded.observation.scene == RouteScene.World &&
                     nowMs() - lastPickupAtMs > PathingSettings.PICKUP_INTERVAL_MS) {
                     pickupNow()
@@ -698,16 +697,100 @@ class PathExecutor(
         }
     }
 
-    private fun afterMove(waypoint: WaypointForTrack) {
+    private fun afterMove(waypoint: WaypointForTrack, gadgetRequests: MutableSet<Int>) {
         waypoint.action?.let {
             if (PathingParty.elementFor(it) != null && party != null) {
                 withWaypointWorld(waypoint) { party.collect(it) }
                 party.consumeYielded()
             }
         }
-        if (waypoint.action == PathAction.UseGadget) {
-            useGadget(waypoint)
-            runtime.delay(1000)
+        if (waypoint.action == PathAction.UseGadget && activePoint !in gadgetRequests) {
+            useGadget(waypoint, gadgetRequests)
+        }
+    }
+
+    private fun checkGadgetPermit() {
+        checkMovementActive()
+        if (!input.permitActive || !runtime.isCapturing()) {
+            input.revokeOrFail()
+            throw RouteAbortException("小道具输入许可或屏幕共享失效")
+        }
+    }
+
+    private fun useGadget(waypoint: WaypointForTrack, requests: MutableSet<Int>) {
+        checkGadgetPermit()
+        val param = waypoint.actionParams.orEmpty().trim()
+        if (param.isNotEmpty() && !param.equals("not_wait", ignoreCase = true) &&
+            param.toDoubleOrNull()?.let { it.isFinite() && it >= 0 } != true) {
+            return log("小道具参数无效，跳过")
+        }
+        if (!vision.gadgetAvailable || !vision.motionAvailable) return log("小道具未标定，跳过")
+        val ground = GroundConfirmation()
+        val state = readGadget(waypoint, ground)
+        if (state != GadgetState.Ready) return log("小道具状态 $state，跳过")
+        checkGadgetPermit()
+        requests.add(activePoint)
+        val receipt = try {
+            input.tapGadget()
+        } catch (error: Exception) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            DispatchReceipt.UNKNOWN
+        }
+        when (receipt) {
+            DispatchReceipt.NOT_ACCEPTED -> {
+                log("小道具未派发")
+                checkGadgetPermit()
+                return
+            }
+            DispatchReceipt.UNKNOWN -> {
+                input.revokeOrFail()
+                throw RouteAbortException("小道具派发结果不明")
+            }
+            DispatchReceipt.ACCEPTED -> Unit
+        }
+        val dispatched = nowMs()
+        lastGadgetAtMs = dispatched
+        input.releaseAll()
+        checkGadgetPermit()
+        val confirmed = readGadget(waypoint, ground, dispatched) is GadgetState.Cooling
+        log(if (confirmed) "小道具生效已确认" else "小道具生效未确认")
+    }
+
+    private fun readGadget(
+        waypoint: WaypointForTrack,
+        ground: GroundConfirmation,
+        dispatched: Long? = null,
+    ): GadgetState {
+        fun fresh(frame: CapturedBgrFrame): Boolean {
+            val now = nowMs()
+            return runtime.isLatestFrame(frame) && now - frame.arrivalElapsedMs in 0L..500L &&
+                (dispatched == null || now - dispatched <= 500)
+        }
+
+        var confirmingZero = false
+        while (true) {
+            val timeout = if (dispatched == null) 500L else dispatched + 500 - nowMs()
+            if (timeout <= 0) return GadgetState.Unknown
+            val guarded = routeGuard.nextGuardedFrame(timeout, allowTimeout = true) ?: return GadgetState.Unknown
+            val frame = checkWaypointWorld(waypoint, guarded).frame
+            try {
+                checkGadgetPermit()
+                if (guarded.yielded || !fresh(frame) || vision.isCookingPage(frame.bgr) ||
+                    vision.calibratedCloseControl(frame.bgr) != null) return GadgetState.Unknown
+                val confirmed = ground.observe(frame, vision)
+                if (ground.status != MotionStatus.Ground) return GadgetState.Unknown
+                if (!confirmed || dispatched != null && frame.arrivalElapsedMs < dispatched) continue
+                checkGadgetPermit()
+                val evidence = vision.gadgetEvidence(frame.bgr)
+                checkGadgetPermit()
+                if (!fresh(frame)) return GadgetState.Unknown
+                val state = evidence.state()
+                if (dispatched != null && state !is GadgetState.Cooling) continue
+                if (!evidence.needsConfirmation || confirmingZero) return state
+                confirmingZero = true
+            } finally {
+                frame.bgr.release()
+            }
         }
     }
 
@@ -755,34 +838,6 @@ class PathExecutor(
         }
     }
 
-    private fun useGadget(waypoint: WaypointForTrack) {
-        log("执行 使用小道具")
-        guardedTapButton(waypoint, GameButton.Gadget)
-        val params = waypoint.actionParams.orEmpty()
-        if (params.contains("not_wait", ignoreCase = true)) {
-            guardedTapButton(waypoint, GameButton.Gadget)
-        } else {
-            // BGI 用 double.TryParse 读最大等待秒数，解析失败时为 0
-            var maxWait = 100.0
-            if (params.isNotEmpty()) maxWait = params.toDoubleOrNull() ?: 0.0
-            val cd = readGadgetCd(waypoint)
-            when {
-                cd != null && cd > 100 -> {
-                    log("小道具 CD ${cd} 秒，时间过长，跳过等待")
-                    guardedTapButton(waypoint, GameButton.Gadget)
-                }
-                cd != null && cd > 0 -> {
-                    val waitMs = if (cd > maxWait) (maxWait * 1000).toLong() else (cd * 1000).toLong() + 100
-                    log("小道具 CD ${cd} 秒，等待")
-                    runtime.delay(waitMs)
-                    guardedTapButton(waypoint, GameButton.Gadget)
-                }
-                else -> guardedTapButton(waypoint, GameButton.Gadget)
-            }
-        }
-        runtime.delay(300)
-    }
-
     private fun <T> withWaypointWorld(waypoint: WaypointForTrack, block: () -> T): T {
         val guarded = checkWaypointWorld(waypoint)
         return try {
@@ -809,20 +864,6 @@ class PathExecutor(
             throw error
         }
         return guarded
-    }
-
-    private fun guardedTapButton(
-        waypoint: WaypointForTrack,
-        button: GameButton,
-        durationMs: Long? = null,
-    ) {
-        val guarded = checkWaypointWorld(waypoint)
-        try {
-            val result = if (durationMs == null) input.tapButton(button) else input.tapButton(button, durationMs)
-            if (!result.succeeded) throw HandledException("${button.id} 触控失败或按钮未标定")
-        } finally {
-            guarded.frame.bgr.release()
-        }
     }
 
     /** 复核只读当前帧，禁止复用旧位置或打开大地图兜底。 */
@@ -927,15 +968,6 @@ class PathExecutor(
             return false
         } finally {
             input.releaseView()
-        }
-    }
-
-    private fun readGadgetCd(waypoint: WaypointForTrack): Double? {
-        val guarded = checkWaypointWorld(waypoint)
-        return try {
-            vision.gadgetCooldownSeconds(guarded.frame.bgr)
-        } finally {
-            guarded.frame.bgr.release()
         }
     }
 

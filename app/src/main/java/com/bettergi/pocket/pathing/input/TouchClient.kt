@@ -1,5 +1,7 @@
 package com.bettergi.pocket.pathing.input
 
+import com.bettergi.pocket.input.DispatchReceipt
+
 /**
  * 地图追踪发到无障碍进程的触控指令。坐标都是原生屏幕像素。
  * 持续触点与瞬时触点由 [com.bettergi.pocket.input.GestureComposer] 合并派发。
@@ -10,6 +12,13 @@ interface TouchClient {
     fun buttonDown(id: String, x: Int, y: Int): Boolean
     fun buttonUp(id: String): Boolean
     fun tap(x: Int, y: Int, durationMs: Long): Boolean
+    val permitActive: Boolean get() = true
+    /** 旧接口的布尔结果无法证明系统是否已受理。 */
+    fun tapReceipt(x: Int, y: Int, durationMs: Long): DispatchReceipt {
+        tap(x, y, durationMs)
+        return DispatchReceipt.UNKNOWN
+    }
+
     fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean
     /** 同步双指缩放，span 是两指间距；不支持的客户端明确返回失败。 */
     fun pinch(centerX: Int, centerY: Int, startSpan: Int, endSpan: Int, durationMs: Long): Boolean = false

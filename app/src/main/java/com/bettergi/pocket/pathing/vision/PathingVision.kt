@@ -57,8 +57,8 @@ interface PathingVision {
 
     fun zhongliSkillVisible(frame: Mat): Boolean
 
-    /** 小道具 CD 秒数。无法识别时返回 null，按没有 CD 处理。 */
-    fun gadgetCooldownSeconds(frame: Mat): Double?
+    val gadgetAvailable: Boolean get() = false
+    fun gadgetEvidence(frame: Mat): GadgetEvidence = GadgetEvidence()
 }
 
 object UnavailablePathingVision : PathingVision {
@@ -67,5 +67,4 @@ object UnavailablePathingVision : PathingVision {
     override fun inDialogue(frame: Mat) = false
     override fun lastDialogueOption(frame: Mat) = null
     override fun zhongliSkillVisible(frame: Mat) = false
-    override fun gadgetCooldownSeconds(frame: Mat) = null
 }
