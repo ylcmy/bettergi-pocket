@@ -868,6 +868,138 @@ class PathExecutorRouteYieldTest {
         }
     }
 
+    @Test
+    fun `sprint needs two fresh ground frames and releases before locating off ground`() {
+        for (motion in listOf(MotionStatus.Unknown, MotionStatus.Swim, MotionStatus.Climb, MotionStatus.Fly)) {
+            val h = Harness(List(16) { FrameState(
+                motion = if (it == 2) motion else MotionStatus.Ground, atTarget = it >= 5,
+            ) }, mode = MoveMode.Run)
+            assertTrue(h.executor.execute(h.route).isSuccess)
+            assertEquals(listOf("locate:1", "locate:2", "buttonDown:sprint", "buttonUp:sprint",
+                "locate:3", "locate:4", "locate:5", "buttonDown:sprint", "locate:6"),
+                h.events.filter { it.startsWith("locate") || it.endsWith(":sprint") }.take(9))
+        }
+    }
+
+    @Test
+    fun `sprint permissions follow motion capability freshness and touch receipts`() {
+        for (mode in listOf(MoveMode.Walk, MoveMode.Dash, MoveMode.Run)) {
+            val action = if (mode == MoveMode.Run) "buttonDown:sprint" else "tap:80:80"
+            for (available in listOf(false, true)) {
+                val h = Harness(List(14) { FrameState(motion = MotionStatus.Unknown, atTarget = it >= 2) }, mode = mode)
+                h.motionAvailable = available
+                assertTrue(h.executor.execute(h.route).isSuccess)
+                assertTrue("padHold" in h.events)
+                assertEquals(mode.name, !available, action in h.events)
+            }
+            val denied = Harness(List(14) { FrameState(atTarget = it >= 3) }, mode = mode)
+            denied.touch.deny = action
+            assertTrue(denied.executor.execute(denied.route).abortBatch)
+            assertEquals(listOf(action, "revoke"), denied.events.dropWhile { it != action }
+                .filterNot { it == "releaseAllAndWait" })
+
+            val stale = Harness(List(16) { FrameState(atTarget = it >= 4) }, mode = mode)
+            stale.onLocate = { if (it == 2) stale.runtime.nextFrame(100)?.bgr?.release() }
+            assertTrue(stale.executor.execute(stale.route).isSuccess)
+            assertFalse(action in stale.events)
+        }
+        val held = Harness(List(16) { FrameState(atTarget = it >= 5) }, mode = MoveMode.Run)
+        held.onLocate = { if (it == 3) held.runtime.nextFrame(100)?.bgr?.release() }
+        assertTrue(held.executor.execute(held.route).isSuccess)
+        assertEquals(listOf("buttonDown:sprint", "locate:3", "buttonUp:sprint", "locate:5"),
+            held.events.filter { it.endsWith(":sprint") || it.startsWith("locate") }.drop(2).take(4))
+
+        val release = Harness(listOf(FrameState(), FrameState(), FrameState(motion = MotionStatus.Swim)),
+            mode = MoveMode.Run)
+        release.touch.deny = "buttonUp:sprint"
+        assertThrows(TouchReleaseException::class.java) { release.executor.execute(release.route) }
+        assertEquals(listOf("buttonUp:sprint", "revoke"), release.events.takeLastWhile { it != "buttonDown:sprint" }
+            .filter { it.endsWith(":sprint") || it == "revoke" })
+    }
+
+    @Test
+    fun `recovery needs nine new stationary samples after swimming and stops on an airborne retreat frame`() {
+        // 1 到达上一点，2..10 仅八个确认样本，11..21 游泳，22..31 重新确认并采满九个。
+        for (lossAt in listOf(32, 33)) {
+            val h = Harness((1..lossAt + 12).map { index ->
+                FrameState(atTarget = index == 1 || index > lossAt, motion = when (index) {
+                    in 11..21 -> MotionStatus.Swim
+                    lossAt -> MotionStatus.Fly
+                    else -> MotionStatus.Ground
+                })
+            }, mode = MoveMode.Run)
+            h.onLocate = { h.advance(1100) }
+            val result = h.executor.execute(h.route.copy(waypoints = h.route.waypoints + h.route.waypoints))
+            assertTrue(h.events.toString(), result.isSuccess)
+            assertEquals(30, h.events.count { it == "padHold" })
+            assertEquals(2, h.events.count { it == "buttonDown:sprint" })
+            assertFalse("locate:$lossAt" in h.events)
+            assertTrue("locate:${lossAt + 1}" in h.events)
+        }
+    }
+
+    @Test
+    fun `sprint stops on cancellation disconnect session loss or frame timeout without further dispatch`() {
+        for (failure in listOf("stop", "disconnect", "session", "timeout")) {
+            val frames = List(2) { FrameState() } + when (failure) {
+                "timeout" -> emptyList()
+                "session" -> listOf(FrameState(session = 2))
+                else -> listOf(FrameState())
+            }
+            val h = Harness(frames, mode = MoveMode.Run)
+            h.onLocate = { if (it == 3) {
+                if (failure == "stop") h.runtime.cancel() else h.stopReason = "断链"
+            } }
+            if (failure == "stop" || failure == "disconnect") {
+                assertThrows(CancellationException::class.java) { h.executor.execute(h.route) }
+            } else {
+                assertTrue(h.executor.execute(h.route).abortBatch)
+            }
+            assertTrue("buttonDown:sprint" in h.events)
+            assertEquals(failure, listOf("revoke"), h.events.dropWhile { it != "buttonDown:sprint" }
+                .drop(1).filterNot { it == "releaseAllAndWait" || it == "locate:3" })
+        }
+    }
+
+    @Test
+    fun `recovery discards a superseded fix only when motion is available`() {
+        for (available in listOf(true, false)) {
+            // 首次回退定位期间插入额外帧。未接入时仍应先全释放并开始回退。
+            val fix = if (available) 12 else 11
+            val h = Harness((1..fix + 16).map { index ->
+                FrameState(atTarget = index == 1 || index >= fix + 2, motion =
+                    if (index == fix + 1) MotionStatus.Swim else MotionStatus.Ground)
+            })
+            h.motionAvailable = available
+            h.onLocate = {
+                h.advance(1100)
+                if (it == fix) h.runtime.nextFrame(100)?.bgr?.release()
+            }
+            val result = h.executor.execute(h.route.copy(waypoints = h.route.waypoints + h.route.waypoints))
+            assertTrue("locate:$fix" in h.events)
+            assertTrue(result.isSuccess)
+            val afterFix = h.events.dropWhile { it != "locate:$fix" }.drop(1)
+            assertEquals(if (available) "locate:${fix + 2}" else "releaseAllAndWait", afterFix.first())
+            assertEquals(if (available) 10 else 9, h.events.count { it == "padHold" })
+        }
+    }
+
+    @Test
+    fun `sprint releases on extra frame before waiting for another guarded frame`() {
+        val h = Harness(listOf(FrameState(), FrameState(), FrameState(motion = MotionStatus.Swim)),
+            mode = MoveMode.Run)
+        var consumed = false
+        h.onSleep = {
+            if (!consumed && "buttonDown:sprint" in h.events) {
+                consumed = true
+                h.runtime.nextFrame(100)?.bgr?.release()
+            }
+        }
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertEquals(listOf("buttonDown:sprint", "buttonUp:sprint", "revoke"),
+            h.events.filter { it.endsWith(":sprint") || it == "revoke" })
+    }
+
     private fun groundReviewHarness() = Harness(List(15) { FrameState(atTarget = it >= 3) }, review = true)
 
     private data class FrameState(
@@ -933,6 +1065,7 @@ class PathExecutorRouteYieldTest {
     }
 
     private class RecordingTouchClient(private val events: MutableList<String>) : TouchClient {
+        var deny: String? = null
         var tapResult = true
         var onRevoke = {}
         var revokeResult = true
@@ -965,7 +1098,7 @@ class PathExecutorRouteYieldTest {
 
         private fun record(name: String, ok: Boolean = true): Boolean {
             events += name
-            return ok
+            return ok && name != deny
         }
     }
 

@@ -7,6 +7,7 @@ import com.bettergi.pocket.pathing.common.Point2f
 import com.bettergi.pocket.pathing.input.CameraControl
 import com.bettergi.pocket.pathing.input.GameInput
 import com.bettergi.pocket.pathing.input.InputResult
+import com.bettergi.pocket.pathing.input.TouchReleaseException
 import com.bettergi.pocket.pathing.map.SceneMap
 import com.bettergi.pocket.pathing.map.MapManager
 import com.bettergi.pocket.pathing.minimap.MiniMapLocator
@@ -260,6 +261,24 @@ class PathExecutor(
         runtime.delay(500)
     }
 
+    private fun checkMovementActive() {
+        try {
+            runtime.checkActive()
+        } catch (e: CancellationException) {
+            input.revokeOrFail()
+            throw e
+        }
+    }
+
+    private fun sprint(hold: Boolean) {
+        checkMovementActive()
+        val result = if (hold) input.holdButton(GameButton.Sprint) else input.tapButton(GameButton.Sprint)
+        if (!result.succeeded) {
+            input.revokeOrFail()
+            throw RouteAbortException("冲刺派发失败，地图追踪已终止。")
+        }
+    }
+
     private fun moveTo(waypoint: WaypointForTrack, previousWaypoint: WaypointForTrack?) {
         log("走向 ${format(waypoint.gameX)}, ${format(waypoint.gameY)}")
         var position = Point2f.DEFAULT
@@ -280,6 +299,34 @@ class PathExecutor(
         var reviewed: GuardedFrame? = null
         val groundConfirmation = GroundConfirmation()
         var unknownSince: Long? = null
+        fun releaseSprint() {
+            if (!sprintHeld) return
+            sprintHeld = false
+            if (!input.releaseButton(GameButton.Sprint).succeeded) {
+                input.revokeOrFail()
+                throw TouchReleaseException()
+            }
+        }
+
+        var recoveryInterrupted = false
+        fun recoveryFix(guarded: GuardedFrame, miniMap: Mat?): Point2f? {
+            if (guarded.yielded) {
+                previousPosition = null
+                groundConfirmation.invalidate()
+            }
+            if (vision.motionAvailable && !groundConfirmation.observe(guarded.frame, vision)) {
+                recoveryInterrupted = true
+                return null
+            }
+            val sample = positionAndTime(guarded, miniMap, waypoint)
+            checkMovementActive()
+            if (vision.motionAvailable && !runtime.isLatestFrame(guarded.frame)) {
+                recoveryInterrupted = true
+                return null
+            }
+            return sample.point
+        }
+
         fun resetAfterYield() {
             unknownSince = null
             groundConfirmation.invalidate()
@@ -308,7 +355,7 @@ class PathExecutor(
                 runtime.delay(0)
                 if (guarded.yielded) resetAfterYield()
                 val confirmedGround = groundConfirmation.observe(screen, vision)
-                if (waypoint.moveMode == MoveMode.Fly) checkFlightActive()
+                if (waypoint.moveMode == MoveMode.Fly) checkMovementActive()
                 if (waypoint.moveMode == MoveMode.Fly && vision.motionAvailable &&
                     groundConfirmation.status == MotionStatus.Unknown) {
                     val now = nowMs()
@@ -317,6 +364,11 @@ class PathExecutor(
                     if (now - since > 3000L) throw RetryException("起跳时运动状态持续未知，重试路径段")
                 } else {
                     unknownSince = null
+                }
+                var groundAllowed = !vision.motionAvailable || confirmedGround
+                if (!groundAllowed) {
+                    history.clear()
+                    releaseSprint()
                 }
                 if (!walkPrepared) {
                     var yielded = false
@@ -333,9 +385,17 @@ class PathExecutor(
                 // 与 BGI 相同：同一帧既定位又算视角，小地图只裁一次
                 val sample = guarded.groundFix?.let { PositionSample(it, 0) }
                     ?: positionAndTime(guarded, miniMap, waypoint)
+                checkMovementActive()
                 position = sample.point
                 extraMs = sample.extraMs
-                if (!sample.reliable) groundConfirmation.invalidate()
+                if (!sample.reliable || !runtime.isLatestFrame(screen)) {
+                    groundConfirmation.invalidate()
+                    if (vision.motionAvailable) {
+                        groundAllowed = false
+                        history.clear()
+                        releaseSprint()
+                    }
+                }
                 frame++
                 val distance = Navigation.getDistance(waypoint.imageX, waypoint.imageY, position)
                 if (distance < 4) {
@@ -383,7 +443,7 @@ class PathExecutor(
                 } else {
                     stablePosition = position
                 }
-                if (waypoint.moveMode != MoveMode.Climb && nowMs() - lastRecord > 1000L + extraMs) {
+                if (groundAllowed && waypoint.moveMode != MoveMode.Climb && nowMs() - lastRecord > 1000L + extraMs) {
                     lastRecord = nowMs()
                     history += position
                     val forcedRecovery = previousWaypoint != null &&
@@ -394,23 +454,33 @@ class PathExecutor(
                         val older = history.getOrElse(history.size - 8) { newest }
                         if (forcedRecovery || abs(newest.x - older.x) + abs(newest.y - older.y) < 3f) {
                             if (forcedRecovery) log("调试：在当前路线线程内触发一次卡死回退")
-                            inTrap++
-                            if (inTrap > 2) throw RetryException("此路线出现3次卡死，重试一次路线或放弃此路线！")
-                            log("疑似卡死，尝试脱离...")
-                            val stuckPosition = recoveryPosition(waypoint)
-                            val previous = previousWaypoint?.let { Point2f(it.imageX.toFloat(), it.imageY.toFloat()) }
-                            if (!trap.retreat(stuckPosition, previous) { moveBackTo(it, waypoint) }) {
-                                throw RetryException("卡死回退未成功，重试当前路径段")
-                            }
-                            // 脱离结束后重新建立方向、按键和卡死采样，旧历史不能立即触发下一次脱离。
                             history.clear()
+                            if (vision.motionAvailable) {
+                                input.releaseAll()
+                                sprintHeld = false
+                                aligned = false
+                            }
+                            recoveryInterrupted = false
+                            val stuckPosition = recoveryPosition(::recoveryFix) ?: continue
+                            if (inTrap >= 2) throw RetryException("此路线出现3次卡死，重试一次路线或放弃此路线！")
+                            log("疑似卡死，尝试脱离...")
+                            val previous = previousWaypoint?.let { Point2f(it.imageX.toFloat(), it.imageY.toFloat()) }
+                            val recovered = trap.retreat(stuckPosition, previous) { target ->
+                                moveBackTo(target, ::recoveryFix)
+                            }
+                            if (recoveryInterrupted) continue
+                            inTrap++
+                            if (!recovered) throw RetryException("卡死回退未成功，重试当前路径段")
+                            // 脱离结束后重新建立方向、按键和卡死采样，旧历史不能立即触发下一次脱离。
                             lastRecord = nowMs()
                             sprintHeld = false
                             lastSprintAt = nowMs()
                             offAngleFrames = 0
                             offAngleSince = 0L
                             groundConfirmation.invalidate()
-                            position = recoveryPosition(waypoint)
+                            // 接入运动识别后由主循环重新定位、转向并确认地面。
+                            if (vision.motionAvailable) continue
+                            position = recoveryPosition(::recoveryFix) ?: continue
                             if (position.isDefault) throw RetryException("回退后定位失败，停止当前行走")
                             stablePosition = position
                             if (!rotateToWaypointWithGuard(waypoint, 5)) {
@@ -453,12 +523,13 @@ class PathExecutor(
                         continue
                     }
                 }
+                val canSprint = groundAllowed && (!vision.motionAvailable || runtime.isLatestFrame(screen))
                 when (waypoint.moveMode) {
                     MoveMode.Fly -> {
                         val last = lastTakeoffMs
                         if (confirmedGround && sample.reliable && runtime.isLatestFrame(screen) &&
                             (last == null || nowMs() - last >= 800L)) {
-                            checkFlightActive()
+                            checkMovementActive()
                             if (!input.tapButton(GameButton.Jump).succeeded) abortFlight("起跳")
                             lastTakeoffMs = nowMs()
                             runtime.delay(200)
@@ -472,23 +543,24 @@ class PathExecutor(
                         continue
                     }
                     MoveMode.Run -> {
-                        val wantSprint = distance > 20
-                        if (wantSprint != sprintHeld) {
-                            if (wantSprint) input.holdButton(GameButton.Sprint) else input.releaseButton(GameButton.Sprint)
-                            sprintHeld = wantSprint
+                        if (!canSprint || distance <= 20) {
+                            releaseSprint()
+                        } else if (!sprintHeld) {
+                            sprint(hold = true)
+                            sprintHeld = true
                         }
                     }
                     MoveMode.Dash -> {
-                        if (distance > 20 && nowMs() - lastSprintAt > 1000L) {
+                        if (canSprint && distance > 20 && nowMs() - lastSprintAt > 1000L) {
                             lastSprintAt = nowMs()
-                            input.tapButton(GameButton.Sprint)
+                            sprint(hold = false)
                         }
                     }
                     MoveMode.Climb -> Unit
                     else -> {
-                        if (distance > PathingSettings.AUTO_RUN_MIN_DISTANCE && PathingSettings.AUTO_RUN && nowMs() - lastSprintAt > 2500L) {
+                        if (canSprint && distance > PathingSettings.AUTO_RUN_MIN_DISTANCE && PathingSettings.AUTO_RUN && nowMs() - lastSprintAt > 2500L) {
                             lastSprintAt = nowMs()
-                            input.tapButton(GameButton.Sprint)
+                            sprint(hold = false)
                         }
                     }
                 }
@@ -513,9 +585,13 @@ class PathExecutor(
                 } else {
                     runtime.delay(PathingSettings.FRAME_INTERVAL_MS)
                 }
+                if (sprintHeld && vision.motionAvailable && !runtime.isLatestFrame(screen)) releaseSprint()
             } finally {
                 // 切人或续盾即使未执行成功，也可能已取走未判断运动状态的新帧。
-                if (!runtime.isLatestFrame(screen)) groundConfirmation.invalidate()
+                if (!runtime.isLatestFrame(screen)) {
+                    groundConfirmation.invalidate()
+                    if (vision.motionAvailable) history.clear()
+                }
                 miniMap?.release()
                 screen.bgr.release()
             }
@@ -524,7 +600,7 @@ class PathExecutor(
     }
 
     /** 在原路线线程上回走，不执行跳跃、攻击、拾取、续盾或再次脱离。 */
-    private fun moveBackTo(target: Point2f, waypoint: WaypointForTrack): Boolean {
+    private fun moveBackTo(target: Point2f, locate: (GuardedFrame, Mat?) -> Point2f?): Boolean {
         val started = nowMs()
         var rotations = 0
         while (true) {
@@ -537,7 +613,7 @@ class PathExecutor(
             val miniMap = locator.extract(guarded.frame.bgr)
             var ready = false
             try {
-                val position = positionAndTime(guarded, miniMap, waypoint).point
+                val position = locate(guarded, miniMap) ?: return false
                 if (position.isDefault) {
                     log("卡死回退定位失败，停止移动")
                     return false
@@ -558,6 +634,7 @@ class PathExecutor(
             }
             input.releaseView()
             try {
+                checkMovementActive()
                 if (!input.holdForward().succeeded) throw HandledException("卡死回退摇杆按下失败")
                 runtime.delay(100)
             } finally {
@@ -641,15 +718,6 @@ class PathExecutor(
         }
     }
 
-    private fun checkFlightActive() {
-        try {
-            runtime.checkActive()
-        } catch (e: CancellationException) {
-            input.revokeOrFail()
-            throw e
-        }
-    }
-
     private fun abortFlight(action: String): Nothing {
         input.revokeOrFail()
         throw RouteAbortException("${action}触控失败，地图追踪已终止。")
@@ -674,7 +742,7 @@ class PathExecutor(
             try {
                 if (guarded.yielded) previous = MotionStatus.Unknown
                 val status = vision.motionStatus(guarded.frame.bgr)
-                checkFlightActive()
+                checkMovementActive()
                 remainingMs()
                 if (status == previous) {
                     when (status) {
@@ -840,12 +908,11 @@ class PathExecutor(
         return PositionSample(position, extra, detected && distance <= 500)
     }
 
-    /** 卡死脱困用的原始定位，不走识别失败兜底（BGI `TrapEscaper` 直接调 `Navigation.GetPosition`）。 */
-    private fun recoveryPosition(waypoint: WaypointForTrack): Point2f {
+    private fun recoveryPosition(locate: (GuardedFrame, Mat?) -> Point2f?): Point2f? {
         val guarded = routeGuard.nextGuardedFrame()
         val miniMap = locator.extract(guarded.frame.bgr)
         return try {
-            positionAndTime(guarded, miniMap, waypoint).point
+            locate(guarded, miniMap)
         } finally {
             miniMap?.release()
             guarded.frame.bgr.release()
