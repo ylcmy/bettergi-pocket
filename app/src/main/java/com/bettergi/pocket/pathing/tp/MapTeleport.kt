@@ -421,12 +421,25 @@ class MapTeleport(
     private fun confirmTeleport(target: TpPoint) {
         val expected = TpCatalog.normalizeCandidate(target.name)
         runtime.delay(200)
+        val calibration = bigMap.teleportRowCalibration
+        fun sameRow(a: TeleportRow, b: TeleportRow) =
+            calibration != null && a.iconType == b.iconType &&
+                TpCatalog.normalizeCandidate(a.text) == TpCatalog.normalizeCandidate(b.text) &&
+                hypot(a.x.toDouble() - b.x, a.y.toDouble() - b.y) <= calibration.tolerance1080p * k
+
         var previous: TeleportRow? = null
         var previousMs = 0L
-        var rowTapped = false
-        repeat(CONFIRM_ATTEMPTS) {
-            val frame = runtime.nextFrameInSession(200) ?: return@repeat
+        var rowTaps = 0
+        var panelOnly = false
+        var tappedList = emptyList<TeleportRow>()
+        var tappedIndex = -1
+        var pollsLeft = CONFIRM_ATTEMPTS
+        while (pollsLeft-- > 0) {
+            val frame = runtime.nextFrameInSession(200) ?: continue
             try {
+                if (calibration != null && (!bigMap.isOpen(frame.bgr) || bigMap.isRegionPanelOpen(frame.bgr))) {
+                    throw RouteAbortException("等待传送面板时页面异常，地图追踪已终止。")
+                }
                 val button = bigMap.teleportButton(frame.bgr)
                 if (button != null) {
                     val identity = bigMap.teleportIdentity(frame.bgr)
@@ -443,27 +456,41 @@ class MapTeleport(
                     runtime.delay(30)
                     return
                 }
-                if (!rowTapped) {
-                    val row = if (bigMap.isOpen(frame.bgr)) {
-                        TpCatalog.selectRow(bigMap.teleportRows(frame.bgr), expected, k)
-                    } else null
+                if (!panelOnly && rowTaps < MAX_ROW_TAPS && (calibration != null || bigMap.isOpen(frame.bgr))) {
+                    val rows = bigMap.teleportRows(frame.bgr).sortedWith(compareBy({ it.y }, { it.x }))
+                    val row = TpCatalog.selectRow(rows, expected, k)
                     val last = previous
-                    if (last != null && row != null &&
-                        bigMap.isTeleportRowStable(last, row, frame.arrivalElapsedMs - previousMs)
+                    // 首击后列表一旦变化，只等迟到面板，不向新列表派发。
+                    if (rowTaps > 0 && (row == null || rows.size != tappedList.size ||
+                            rows[tappedIndex] != row || rows.indices.any { !sameRow(tappedList[it], rows[it]) })
                     ) {
+                        panelOnly = true
+                        previous = null
+                    } else if (last != null && row != null && calibration != null &&
+                        frame.arrivalElapsedMs - previousMs >= calibration.settleMs && sameRow(last, row)
+                    ) {
+                        if (rowTaps == 0) {
+                            tappedList = rows
+                            tappedIndex = rows.indexOf(row)
+                        }
                         input.releaseAll()
                         tapTeleport(row.x, row.y, "传送候选")
-                        rowTapped = true
+                        rowTaps++
+                        pollsLeft = CONFIRM_ATTEMPTS
+                        previous = null
+                    } else {
+                        previous = row
                     }
-                    previous = row
                     previousMs = frame.arrivalElapsedMs
                 }
             } finally {
                 frame.bgr.release()
             }
-            runtime.delay(80)
+            runtime.delay(if (previous != null && calibration != null) calibration.settleMs else 80L)
         }
-        throw HandledException("点击传送点后没有出现传送按钮")
+        if (rowTaps == MAX_ROW_TAPS) throw RouteAbortException("传送候选点击次数耗尽，未出现传送面板")
+        if (calibration == null) throw HandledException("点击传送点后没有出现传送按钮")
+        throw RouteAbortException("点击传送点后没有出现传送按钮")
     }
 
     /**
@@ -524,6 +551,7 @@ class MapTeleport(
         /** BGI `WaitForBigMapUiAppear(63)`。 */
         const val OPEN_MAP_ATTEMPTS = 63
         const val CONFIRM_ATTEMPTS = 24
+        const val MAX_ROW_TAPS = 3
         /** BGI 等加载：600 × 100 ms。 */
         const val LOAD_POLLS = 600
         /** BGI `WaitForCloseMap`：十次轮询，过渡期间同一层只点一次。 */
@@ -535,12 +563,17 @@ class MapTeleport(
 
 data class TeleportIdentity(val name: String? = null, val type: String? = null)
 
+data class TeleportRowCalibration(val settleMs: Long, val tolerance1080p: Double) {
+    init {
+        require(settleMs > 0 && tolerance1080p.isFinite() && tolerance1080p >= 0)
+    }
+}
+
 interface BigMapUi {
     /** 未标定时只走直接面板。 */
     fun teleportRows(frame: Mat): List<TeleportRow> = emptyList()
 
-    /** #46 接入跨帧复核前禁止点击。 */
-    fun isTeleportRowStable(previous: TeleportRow, current: TeleportRow, elapsedMs: Long): Boolean = false
+    val teleportRowCalibration: TeleportRowCalibration? get() = null
 
     /** 仅返回明确识别的目标信息，名称、类型未标定时保持未知。 */
     fun teleportIdentity(frame: Mat): TeleportIdentity? = null
