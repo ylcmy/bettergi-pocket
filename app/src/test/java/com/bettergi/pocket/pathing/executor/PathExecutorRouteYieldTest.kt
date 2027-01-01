@@ -1,6 +1,8 @@
 package com.bettergi.pocket.pathing.executor
 
 import com.bettergi.pocket.capture.CapturedBgrFrame
+import com.bettergi.pocket.input.DispatchReceipt
+import com.bettergi.pocket.pathing.model.RetryException
 import com.bettergi.pocket.input.ForegroundReason
 import com.bettergi.pocket.input.ForegroundState
 import com.bettergi.pocket.input.ForegroundStatus
@@ -30,6 +32,8 @@ import com.bettergi.pocket.pathing.tp.BigMapUi
 import com.bettergi.pocket.pathing.tp.MapTeleport
 import com.bettergi.pocket.pathing.tp.PathingTeleport
 import com.bettergi.pocket.pathing.tp.UnimplementedTeleport
+import com.bettergi.pocket.pathing.vision.GadgetEvidence
+import com.bettergi.pocket.pathing.vision.GadgetState
 import com.bettergi.pocket.pathing.vision.MotionEvidence
 import com.bettergi.pocket.pathing.vision.AnomalyCloseKind
 import com.bettergi.pocket.pathing.vision.AnomalyCloseTarget
@@ -1110,6 +1114,204 @@ class PathExecutorRouteYieldTest {
             h.events.filter { it.endsWith(":sprint") || it == "revoke" })
     }
 
+    @Test fun `gadget uncalibrated never probes even with timer enabled`() {
+        val h = Harness(List(80) { FrameState(atTarget = it >= 5) }, gadget = true, params = "not_wait", timer = 1)
+        val result = h.executor.execute(h.route)
+        assertTrue(h.logs.toString(), result.isSuccess)
+        assertEquals(0, h.events.count { it == "tap:65:65" })
+    }
+
+    @Test fun `gadget requires unambiguous evidence and strict seconds`() {
+        val equipped = GadgetEvidence(equipped = true)
+        val ready = equipped.copy(available = true)
+        assertEquals(GadgetState.Ready, ready.state())
+        assertEquals(GadgetState.Unequipped, GadgetEvidence(emptySlot = true).state())
+        for (invalid in listOf(GadgetEvidence(), equipped, GadgetEvidence(available = true),
+            ready.copy(emptySlot = true), ready.copy(ocr = "5"), equipped.copy(emptySlot = true))) {
+            assertEquals(GadgetState.Unknown, invalid.state())
+        }
+        for (text in listOf("", " ", "3秒", "2 3", "1.2.3", "-1", "+1", "1e1", "NaN", "Infinity", "1O", "100.1")) {
+            assertEquals(text, GadgetState.Unknown, ready.copy(ocr = text).state())
+            assertEquals(text, GadgetState.Unknown, equipped.copy(ocr = text).state())
+        }
+        assertEquals(GadgetState.Cooling(100.0), equipped.copy(ocr = "100").state())
+        assertEquals(GadgetState.Cooling(2.5), equipped.copy(ocr = "2,5").state())
+        assertEquals(GadgetState.Cooling(0.1), equipped.copy(ocr = "0.1").state())
+        assertEquals(GadgetState.Unknown, ready.copy(ocr = "0").state())
+    }
+
+    @Test fun `gadget ready point requests once and confirms new cooldown after release`() {
+        for (param in listOf("not_wait", "0")) {
+            val h = gadgetHarness(param)
+            h.readGadget = {
+                if (h.requests == 0) ready else {
+                    assertEquals("releaseAllAndWait", h.events.last())
+                    ready.copy(available = false, ocr = "3,5")
+                }
+            }
+            h.touch.onTap = { if (h.events.last() == "tap:65:65") h.advance(30) }
+            val result = h.executor.execute(h.route)
+            assertTrue(h.logs.toString(), result.isSuccess)
+            assertEquals(1, h.requests)
+            assertTrue(h.logs.toString(), h.logs.any { "小道具生效已确认" in it })
+        }
+    }
+
+    private val ready = GadgetEvidence(equipped = true, available = true)
+    private fun gadgetHarness(param: String = "0") =
+        Harness(List(80) { FrameState(atTarget = true) }, gadget = true, params = param)
+
+    @Test fun `gadget zero needs fresh ready and cooldown never permits a retry`() {
+        val zero = ready.copy(available = false, ocr = "0,0")
+        val cooling = zero.copy(ocr = "0.1")
+        for (next in listOf(ready, zero, cooling, GadgetEvidence(), GadgetEvidence(emptySlot = true))) {
+            val h = gadgetHarness()
+            var reads = 0
+            h.readGadget = {
+                if (h.requests > 0) h.advance(100)
+                if (++reads == 1) zero else next
+            }
+            assertTrue(h.executor.execute(h.route).isSuccess)
+            assertEquals(next.toString(), if (next == ready) 1 else 0, h.requests)
+        }
+        for (param in listOf("0", "not_wait", "", "20", "not_wait_extra", "-1", "NaN", "Infinity")) {
+            val h = gadgetHarness(param)
+            h.readGadget = { if (param in listOf("0", "not_wait", "", "20")) cooling else ready }
+            assertTrue(h.executor.execute(h.route).isSuccess)
+            assertEquals(param, 0, h.requests)
+        }
+    }
+
+    @Test fun `gadget observes delayed effect only within 500 ms of receipt including release`() {
+        for (elapsed in listOf(500L, 501L)) {
+            val h = gadgetHarness()
+            var receipt = 0L
+            h.touch.onTap = {
+                if (h.requests == 1 && receipt == 0L) {
+                    h.advance(100)
+                    receipt = h.nowMs()
+                    h.touch.onRelease = { h.advance(200); h.touch.onRelease = {} }
+                }
+            }
+            var observations = 0
+            h.readGadget = {
+                if (h.requests == 0 || ++observations == 1) ready else {
+                    h.advance(elapsed - 200)
+                    GadgetEvidence(equipped = true, ocr = "2")
+                }
+            }
+            assertTrue(h.executor.execute(h.route).isSuccess)
+            assertEquals(receipt, h.executor.lastGadgetAtMs)
+            assertEquals(1, h.requests)
+            val expected = if (elapsed == 500L) "生效已确认" else "生效未确认"
+            assertTrue(h.logs.toString(), h.logs.any { expected in it })
+        }
+    }
+
+    @Test fun `gadget missing receipt aborts and revokes even when submission throws`() {
+        for (throws in listOf(false, true)) {
+            val h = gadgetHarness()
+            h.readGadget = { ready }
+            h.touch.receipt = null
+            h.touch.deny = "tap:65:65"
+            h.touch.onTap = { if (throws && h.requests > 0) error("lost receipt") }
+            val result = h.executor.execute(h.route)
+            assertTrue(result.abortBatch)
+            assertEquals(null, h.executor.lastGadgetAtMs)
+            assertEquals(1, h.requests)
+            val revoked = h.events.indexOf("revoke")
+            assertTrue(revoked > h.events.indexOf("tap:65:65"))
+            assertTrue(h.events.drop(revoked + 1).all { it == "releaseAllAndWait" })
+        }
+    }
+
+    @Test fun `gadget explicit rejection never timestamps or retries and lost permit aborts`() {
+        for (lost in listOf(false, true)) {
+            val h = gadgetHarness()
+            h.readGadget = { ready }
+            h.touch.receipt = DispatchReceipt.NOT_ACCEPTED
+            h.touch.onTap = { if (h.requests > 0) h.touch.permitActive = !lost }
+            var retried = false
+            h.touch.onRelease = {
+                if (h.requests > 0 && !lost && !retried) {
+                    retried = true
+                    throw RetryException("retry segment")
+                }
+            }
+            val result = h.executor.execute(h.route)
+            assertEquals(lost, result.abortBatch)
+            assertEquals(!lost, result.isSuccess)
+            assertEquals(!lost, retried)
+            assertEquals(1, h.requests)
+            assertEquals(null, h.executor.lastGadgetAtMs)
+            assertEquals(lost, "revoke" in h.events)
+        }
+    }
+
+    @Test fun `gadget zero confirmation rejects stale unsafe and cross session frames`() {
+        for (frame in listOf(FrameState(session = 2), FrameState(sequence = 1), FrameState(arrival = 1),
+            FrameState(bigMap = true), FrameState(mainUi = false), FrameState(close = 4 to 5),
+            FrameState(cooking = true), FrameState(motion = MotionStatus.Swim),
+            FrameState(motion = MotionStatus.Unknown), FrameState(dialogue = true))) {
+            val h = gadgetHarness()
+            var first = true
+            h.readGadget = {
+                if (first) {
+                    first = false
+                    h.nextFrame = frame
+                    GadgetEvidence(equipped = true, ocr = "0")
+                } else error("invalid confirmation frame reached OCR: $frame")
+            }
+            val result = h.executor.execute(h.route)
+            if (frame.session == 2L || frame.sequence == 1L) assertTrue(result.abortBatch)
+            assertFalse(first)
+            assertEquals(frame.toString(), 0, h.requests)
+        }
+    }
+
+    @Test fun `gadget checks stop permit and elapsed time after OCR before tapping`() {
+        for (case in listOf("stop", "permit", "late", "disconnect", "capture")) {
+            val h = gadgetHarness()
+            h.readGadget = {
+                when (case) {
+                    "stop" -> h.runtime.cancel()
+                    "permit" -> h.touch.permitActive = false
+                    "late" -> h.advance(501)
+                    "disconnect" -> h.stopReason = "断链"
+                    "capture" -> h.capturing = false
+                }
+                ready
+            }
+            when (case) {
+                "stop", "disconnect" -> assertThrows(CancellationException::class.java) { h.executor.execute(h.route) }
+                "late" -> assertTrue(h.executor.execute(h.route).isSuccess)
+                else -> assertTrue(h.executor.execute(h.route).abortBatch)
+            }
+            assertEquals(case, 0, h.requests)
+            assertEquals(case != "late", "revoke" in h.events)
+        }
+    }
+
+    @Test fun `gadget unconfirmed release stops before observation or other business input`() {
+        val h = gadgetHarness()
+        h.readGadget = { assertEquals(0, h.requests); ready }
+        h.touch.onTap = { if (h.requests > 0) h.touch.releaseResult = false }
+        assertThrows(TouchReleaseException::class.java) { h.executor.execute(h.route) }
+        assertTrue(h.executor.lastGadgetAtMs != null)
+        assertEquals(1, h.requests)
+        assertTrue(h.events.drop(h.events.indexOf("tap:65:65") + 1).all { it == "releaseAllAndWait" })
+    }
+
+    @Test fun `gadget legacy queue success alone cannot establish dispatch`() {
+        val h = gadgetHarness()
+        h.readGadget = { ready }
+        h.touch.receipt = null
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertEquals(1, h.requests)
+        assertEquals(null, h.executor.lastGadgetAtMs)
+        assertTrue("revoke" in h.events)
+    }
+
     private fun groundReviewHarness() = Harness(List(15) { FrameState(atTarget = it >= 3) }, review = true)
 
     private data class FrameState(
@@ -1137,13 +1339,16 @@ class PathExecutorRouteYieldTest {
         private var consumed = 0
         private val byWidth = HashMap<Int, FrameState>()
 
-        override fun isCapturing(): Boolean = true
+        var nextFrame: FrameState? = null
+        var capturing = true
+        override fun isCapturing(): Boolean = capturing
 
         override fun acquireNewer(afterSequence: Long, timeoutMs: Long): CapturedBgrFrame? {
             if (consumed >= states.size) return null
             val width = consumed + 1
             consumed++
-            val state = states[width - 1]
+            val state = nextFrame ?: states[width - 1]
+            nextFrame = null
             byWidth[width] = state
             return CapturedBgrFrame(width, 1, Mat(1, width, CvType.CV_8UC3),
                 state.sequence ?: width.toLong(), state.session, state.arrival ?: arrival())
@@ -1154,6 +1359,9 @@ class PathExecutorRouteYieldTest {
     }
 
     private class ScriptVision(private val frames: ScriptedFrames) : PathingVision {
+        var readGadget: (() -> GadgetEvidence)? = null
+        override val gadgetAvailable get() = readGadget != null
+        override fun gadgetEvidence(frame: Mat) = checkNotNull(readGadget).invoke()
         override var motionAvailable = true
         var onMotion: (Int) -> Unit = {}
         override fun motionEvidence(frame: Mat): MotionEvidence {
@@ -1171,11 +1379,17 @@ class PathExecutorRouteYieldTest {
         override fun inDialogue(frame: Mat): Boolean = frames.state(frame).dialogue
         override fun lastDialogueOption(frame: Mat): Pair<Int, Int>? = frames.state(frame).option
         override fun zhongliSkillVisible(frame: Mat): Boolean = false
-        override fun gadgetCooldownSeconds(frame: Mat): Double? = null
     }
 
     private class RecordingTouchClient(private val events: MutableList<String>) : TouchClient {
         var deny: String? = null
+        var receipt: DispatchReceipt? = DispatchReceipt.ACCEPTED
+        override var permitActive = true
+        override fun tapReceipt(x: Int, y: Int, durationMs: Long): DispatchReceipt {
+            val explicit = receipt ?: return super.tapReceipt(x, y, durationMs)
+            tap(x, y, durationMs)
+            return explicit
+        }
         var tapResult = true
         var onRevoke = {}
         var revokeResult = true
@@ -1193,7 +1407,9 @@ class PathExecutorRouteYieldTest {
         override fun dragStep(x: Int, y: Int, durationMs: Long): Boolean = record("dragStep")
         override fun dragEnd(): Boolean = record("dragEnd")
         override fun releaseAll(): Boolean = record("releaseAll")
-        override fun releaseAllAndWait(timeoutMs: Long): Boolean = record("releaseAllAndWait", releaseResult)
+        var onRelease = {}
+        override fun releaseAllAndWait(timeoutMs: Long): Boolean =
+            record("releaseAllAndWait", releaseResult).also { onRelease() }
         override fun revokePermitAndRelease(timeoutMs: Long): Boolean {
             events += "revoke"
             onRevoke()
@@ -1222,6 +1438,8 @@ class PathExecutorRouteYieldTest {
         guardian: String? = null,
         walker: String? = null,
         mapRecognition: Boolean = false,
+        gadget: Boolean = false,
+        timer: Int = 0,
         stopFlying: Boolean = false,
         params: String? = null,
     ) {
@@ -1232,6 +1450,10 @@ class PathExecutorRouteYieldTest {
             nowNs / 1_000_000
         }
         private val scripted = ScriptVision(frames)
+        var nextFrame by frames::nextFrame
+        var capturing by frames::capturing
+        var readGadget by scripted::readGadget
+        val requests get() = events.count { it == "tap:65:65" }
         var motionAvailable by scripted::motionAvailable
         var onMotion by scripted::onMotion
         private val vision = overrideVision ?: scripted
@@ -1268,6 +1490,7 @@ class PathExecutorRouteYieldTest {
             buttons = GameButton.entries.associateWith {
                 when {
                     (mode == MoveMode.Fly || stopFlying) && it == GameButton.Attack -> ControlPoint(70, 70)
+                    it == GameButton.Gadget -> ControlPoint(65, 65)
                     it == GameButton.Skill -> ControlPoint(75, 75)
                     else -> ControlPoint(80, 80)
                 }
@@ -1281,8 +1504,8 @@ class PathExecutorRouteYieldTest {
             gameY = 0.0,
             kind = WaypointKind.Path,
             moveMode = mode,
-            action = if (stopFlying) PathAction.StopFlying else null,
-            actionCode = if (stopFlying) "stop_flying" else null,
+            action = if (gadget) PathAction.UseGadget else if (stopFlying) PathAction.StopFlying else null,
+            actionCode = if (gadget) "use_gadget" else if (stopFlying) "stop_flying" else null,
             actionParams = params,
             misidentification = if (mapRecognition) Misidentification(handlingMode = "mapRecognition")
                 else Misidentification(),
@@ -1302,7 +1525,7 @@ class PathExecutorRouteYieldTest {
             runtime = runtime,
             input = input,
             locator = MiniMapLocator(MiniMapLayout(IntSize(100, 100), IntRect(50, 100, 100, 100))),
-            settings = PathingSettings(),
+            settings = PathingSettings(useGadgetIntervalMs = timer),
             vision = vision,
             teleport = if (!mapRecognition) UnimplementedTeleport else object : PathingTeleport by MapTeleport(
                 runtime, input, null, 100, 100, emptyList(),

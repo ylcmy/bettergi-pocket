@@ -107,6 +107,36 @@ class RouteTouchPermitTest {
         }
     }
 
+    @Test
+    fun `gadget receipts survive overlay and permit rotation`() {
+        for (receipt in DispatchReceipt.entries) {
+            val channel = MainInputChannel(object : RecordingBridge() {
+                override fun dispatch(permit: InputPermit, gesture: InputGesture) = receipt
+            })
+            try {
+                val session = channel.open(InputTask.PATHING)!!
+                val rotating = RotatingTouchClient { null }
+                rotating.replace(PassthroughTouchClient(object : PassthroughOverlay {
+                    override fun prepareArea(x1: Int, y1: Int, x2: Int, y2: Int) = true
+                    override fun restore() = Unit
+                }, AccessibilityTouchClient(session), object : MainThreadExecutor {
+                    override fun isMain() = false
+                    override fun postDelayed(delayMs: Long, task: () -> Unit): Boolean {
+                        task()
+                        return true
+                    }
+                }, { true }))
+                assertEquals(receipt, rotating.tapReceipt(1, 2, 50))
+                assertEquals(receipt == DispatchReceipt.ACCEPTED, rotating.permitActive)
+                assertTrue(rotating.revokePermitAndRelease())
+                assertFalse(rotating.permitActive)
+                assertEquals(DispatchReceipt.NOT_ACCEPTED, rotating.tapReceipt(1, 2, 50))
+            } finally {
+                channel.close()
+            }
+        }
+    }
+
     private open class RecordingBridge : InputBridge {
         val events = CopyOnWriteArrayList<String>()
         val openedPackages = CopyOnWriteArrayList<String?>()
