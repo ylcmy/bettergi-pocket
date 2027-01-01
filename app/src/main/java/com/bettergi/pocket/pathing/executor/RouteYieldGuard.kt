@@ -46,8 +46,8 @@ internal class RouteYieldGuard(
         return RouteObservation(RouteScene.World)
     }
 
-    fun nextGuardedFrame(): GuardedFrame {
-        var current = revokeOnFailure { nextFrame("路线执行时") }
+    fun nextGuardedFrame(timeoutMs: Long = LocationReport.FRESH_FRAME_TIMEOUT_MS): GuardedFrame {
+        var current = revokeOnFailure { nextFrame("路线执行时", timeoutMs) }
         var yielded = false
         var closeAttempts = 0
         var lastClosePoint: Pair<Int, Int>? = null
@@ -131,8 +131,8 @@ internal class RouteYieldGuard(
         return nextFrame("剧情处理结束后")
     }
 
-    private fun nextFrame(reason: String): CapturedBgrFrame {
-        return runtime.nextFrameInSession(LocationReport.FRESH_FRAME_TIMEOUT_MS)
+    private fun nextFrame(reason: String, timeoutMs: Long = LocationReport.FRESH_FRAME_TIMEOUT_MS): CapturedBgrFrame {
+        return runtime.nextFrameInSession(timeoutMs)
             ?: throw RouteAbortException("${reason}取帧失败，地图追踪已终止。")
     }
 

@@ -70,14 +70,8 @@ class PathExecutor(
     private var routeActions: Set<PathAction> = emptySet()
 
     init {
-        party?.setBeforeInput {
-            val waypoint = activeWaypoint ?: return@setBeforeInput false
-            val guarded = checkWaypointWorld(waypoint)
-            try {
-                guarded.yielded
-            } finally {
-                guarded.frame.bgr.release()
-            }
+        party?.nextWorldFrame = { timeout ->
+            checkWaypointWorld(checkNotNull(activeWaypoint), timeout)
         }
     }
 
@@ -307,9 +301,8 @@ class PathExecutor(
             try {
                 runtime.delay(0)
                 if (guarded.yielded) resetAfterYield()
-                val confirmedGround = runtime.review != null && waypoint.moveMode == MoveMode.Walk &&
-                    groundConfirmation.observe(screen, vision)
-                if (!walkPrepared) {
+                val confirmedGround = groundConfirmation.observe(screen, vision)
+                if (!walkPrepared && confirmedGround) {
                     var yielded = false
                     if (waypoint.moveMode !in listOf(MoveMode.Fly, MoveMode.Climb, MoveMode.Swim)) {
                         party?.walk()
@@ -414,7 +407,8 @@ class PathExecutor(
                         }
                     }
                 }
-                if (distance > 10 && waypoint.moveMode == MoveMode.Walk) {
+                if (confirmedGround && distance > 10 && waypoint.moveMode == MoveMode.Walk &&
+                    runtime.isLatestFrame(screen)) {
                     val guardian = party?.renewGuardianOutcome()
                     if (guardian?.yielded == true) {
                         resetAfterYield()
@@ -493,7 +487,7 @@ class PathExecutor(
                 val review = runtime.review
                 if (review != null) {
                     // confirmedGround 由 GroundConfirmation.observe 产出，已要求运动识别可用。
-                    val eligible = confirmedGround && sample.reliable && runtime.isLatestFrame(screen)
+                    val eligible = waypoint.moveMode == MoveMode.Walk && confirmedGround && sample.reliable && runtime.isLatestFrame(screen)
                     reviewed = review.afterWalk(runtime, input, screen, PathingSettings.FRAME_INTERVAL_MS, eligible) {
                         groundFix(it, waypoint)
                     }
@@ -692,8 +686,11 @@ class PathExecutor(
         }
     }
 
-    private fun checkWaypointWorld(waypoint: WaypointForTrack): GuardedFrame {
-        val guarded = routeGuard.nextGuardedFrame()
+    private fun checkWaypointWorld(
+        waypoint: WaypointForTrack,
+        timeoutMs: Long = LocationReport.FRESH_FRAME_TIMEOUT_MS,
+    ): GuardedFrame {
+        val guarded = routeGuard.nextGuardedFrame(timeoutMs)
         if (!guarded.yielded) return guarded
         try {
             val miniMap = locator.extract(guarded.frame.bgr)

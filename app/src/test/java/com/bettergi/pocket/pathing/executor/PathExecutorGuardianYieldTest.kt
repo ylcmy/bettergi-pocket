@@ -24,6 +24,7 @@ import com.bettergi.pocket.pathing.party.PathingParty
 import com.bettergi.pocket.pathing.party.VisibleAvatar
 import com.bettergi.pocket.pathing.settings.PathingSettings
 import com.bettergi.pocket.pathing.tp.UnimplementedTeleport
+import com.bettergi.pocket.pathing.vision.MotionStatus
 import com.bettergi.pocket.pathing.vision.PathingVision
 import com.bettergi.pocket.recognition.IntRect
 import com.bettergi.pocket.recognition.IntSize
@@ -40,22 +41,14 @@ class PathExecutorGuardianYieldTest {
     fun `yield inside guardian renewal returns to walk loop on a fresh frame`() {
         val events = ArrayList<String>()
         val states = buildList {
-            add(FrameState()) // prepare snapshot
-            add(FrameState()) // after prepare switch
-            add(FrameState()) // waypoint world guard
-            add(FrameState(atTarget = false)) // move loop
-            add(FrameState()) // walking avatar snapshot
-            add(FrameState()) // guardian target snapshot
-            add(FrameState(dialogue = true, mainUi = false)) // yield before guardian switch
+            repeat(7) { add(FrameState()) } // 准备与路径点复核
+            repeat(4) { add(FrameState()) } // 两帧行走、两帧确认行走位
+            repeat(4) { add(FrameState()) } // 重新确认地面与生存位
+            add(FrameState(dialogue = true, mainUi = false)) // 切人前让行
             repeat(11) { add(FrameState()) }
-            add(FrameState(atTarget = false)) // post-dialogue relocation
-            add(FrameState()) // after guardian switch
-            add(FrameState()) // skill guard
-            add(FrameState()) // walk-back snapshot
-            add(FrameState()) // walk-back guard
-            add(FrameState()) // after walk-back switch
-            add(FrameState(atTarget = true)) // fresh move loop after yield
-            repeat(10) { add(FrameState(atTarget = true)) } // endpoint pickup
+            add(FrameState()) // 让行后重定位
+            repeat(16) { add(FrameState()) } // 重新确认、续盾并切回
+            repeat(11) { add(FrameState(atTarget = true)) }
         }
         val frames = ScriptedFrames(states)
         val vision = ScriptVision(frames)
@@ -128,10 +121,13 @@ class PathExecutorGuardianYieldTest {
         val result = executor.execute(route)
 
         assertTrue(result.errorMessage, result.isSuccess)
-        assertEquals("yielded renewal must not issue another stale walk hold", 1, events.count { it == "padHold" })
-        assertTrue(events.contains("locate:19"))
-        val freshLocate = events.indexOf("locate:25")
-        assertTrue("post-yield walk loop must relocate from a fresh frame", freshLocate > events.indexOf("locate:19"))
+        val revoke = events.indexOf("revoke")
+        val relocated = events.indexOf("locate:28")
+        val freshLocate = events.indexOf("locate:29")
+        assertTrue(events.toString(), revoke >= 0 && relocated > revoke && freshLocate > relocated)
+        assertEquals(listOf("revoke", "reopen", "locate:28"),
+            events.subList(revoke, freshLocate).filterNot { it == "releaseAllAndWait" })
+        assertTrue(events.indexOf("switch:芭芭拉") > freshLocate)
         assertTrue(events.contains("tap:75:75"))
     }
 
@@ -152,7 +148,7 @@ class PathExecutorGuardianYieldTest {
             val width = consumed + 1
             consumed++
             byWidth[width] = states[width - 1]
-            return CapturedBgrFrame(width, 1, Mat(1, width, CvType.CV_8UC3), width.toLong())
+            return CapturedBgrFrame(width, 1, Mat(1, width, CvType.CV_8UC3), width.toLong(), sessionId = 7)
         }
 
         fun state(frame: Mat): FrameState = byWidth[frame.cols()]
@@ -161,6 +157,7 @@ class PathExecutorGuardianYieldTest {
 
     private class ScriptVision(private val frames: ScriptedFrames) : PathingVision {
         override val motionAvailable = true
+        override fun motionStatus(frame: Mat) = MotionStatus.Ground
         override fun isInMainUi(frame: Mat): Boolean = frames.state(frame).mainUi
         override fun isInBigMap(frame: Mat): Boolean = false
         override fun inDialogue(frame: Mat): Boolean = frames.state(frame).dialogue

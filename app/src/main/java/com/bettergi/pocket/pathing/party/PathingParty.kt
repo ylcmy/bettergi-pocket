@@ -1,11 +1,19 @@
 package com.bettergi.pocket.pathing.party
 
 import android.os.SystemClock
+import com.bettergi.pocket.capture.CapturedBgrFrame
 import com.bettergi.pocket.pathing.GameButton
+import com.bettergi.pocket.pathing.executor.GroundConfirmation
+import com.bettergi.pocket.pathing.executor.GuardedFrame
+import com.bettergi.pocket.pathing.executor.LocationReport
 import com.bettergi.pocket.pathing.executor.PathingRuntime
+import com.bettergi.pocket.pathing.executor.RouteYieldGuard
 import com.bettergi.pocket.pathing.input.GameInput
+import com.bettergi.pocket.pathing.input.TouchReleaseException
 import com.bettergi.pocket.pathing.model.HandledException
 import com.bettergi.pocket.pathing.model.PathAction
+import com.bettergi.pocket.pathing.model.RetryException
+import com.bettergi.pocket.pathing.model.RouteAbortException
 import com.bettergi.pocket.pathing.settings.PathingSettings
 import com.bettergi.pocket.pathing.vision.PathingVision
 
@@ -27,14 +35,10 @@ class PathingParty(
     private val lastSkill = HashMap<String, Long>()
     // 切人失败的角色可能已经死亡；本条路线内不再尝试，重新识别队伍也不清除。
     private val failedSwitchAvatars = HashSet<String>()
-    private var beforeInput: (() -> Boolean)? = null
+    internal var nextWorldFrame: (Long) -> GuardedFrame = RouteYieldGuard(runtime, input, vision, log)::nextGuardedFrame
     private var yielded = false
 
     fun invalidate() { team = emptyList() }
-
-    fun setBeforeInput(guard: (() -> Boolean)?) {
-        beforeInput = guard
-    }
 
     fun consumeYielded(): Boolean {
         val value = yielded
@@ -45,7 +49,7 @@ class PathingParty(
     fun prepare(actions: Set<PathAction>) {
         if (team.isNotEmpty()) return
         input.releaseAll()
-        val before = snapshot()
+        val before = checkNotNull(snapshot(moving = false))
         // 先切到一个可见角色，通过列表差集识别原来隐藏的第四人。
         val after = before.visible.firstNotNullOfOrNull {
             val name = it.avatar.name
@@ -61,9 +65,13 @@ class PathingParty(
     }
 
     fun walk() {
+        if (vision.motionAvailable) switchWalker(moving = true)
+    }
+
+    private fun switchWalker(moving: Boolean) {
         while (true) {
             val avatar = mainAvatar() ?: return
-            if (switchTo(avatar.name)) return
+            if (switchTo(avatar.name, moving) || avatar.name !in failedSwitchAvatars) return
         }
     }
 
@@ -72,7 +80,7 @@ class PathingParty(
 
     internal fun renewGuardianOutcome(): GuardianOutcome {
         yielded = false
-        val performed = renewGuardianInternal()
+        val performed = vision.motionAvailable && renewGuardianInternal()
         return GuardianOutcome(performed, consumeYielded())
     }
 
@@ -83,16 +91,15 @@ class PathingParty(
         val interval = if (settings.guardianIntervalSeconds > 0) settings.guardianIntervalSeconds else configuredCd
         if (interval < 1) fail("生存位战技冷却未配置，请设置续盾间隔")
         if (lastGuardian?.let { nowMs() - it < (interval * 1000).toLong() } == true) return false
-        input.releaseAll()
-        if (!switchTo(guardian.name)) return false
+        if (!switchTo(guardian.name, moving = true)) return false
         if (guardian.name == "钟离") {
             // PC 同样向身后放柱子，避免挡住路线。
-            guardInput()
+            if (!guardInput(moving = true)) return false
             requireInput(input.holdBackward().succeeded, "转向")
             runtime.delay(200)
             input.releasePad()
         }
-        useSkill(guardian, longPress)
+        if (!useSkill(guardian, longPress, moving = true)) return false
         lastGuardian = nowMs()
         log("生存位 ${guardian.name}：${if (longPress) "长按" else "短按"}战技")
         walk()
@@ -103,7 +110,7 @@ class PathingParty(
         val element = elementFor(action) ?: return
         val avatar = elementAvatar(element) ?: return
         input.releaseAll()
-        if (!switchTo(avatar.name)) return
+        if (!switchTo(avatar.name, moving = false)) return
         log("${elementName(element)}元素采集：${avatar.name}")
         if (avatar.normalAttack) {
             guardInput()
@@ -112,7 +119,7 @@ class PathingParty(
             useSkill(avatar, false)
         }
         runtime.delay(500)
-        walk()
+        switchWalker(moving = false)
     }
 
     private fun availableTeam(): List<PartyAvatar> = team.filter { it.name !in failedSwitchAvatars }
@@ -132,25 +139,28 @@ class PathingParty(
             candidates.firstOrNull().takeIf { element !in settings.elementAvatars }
     }
 
-    private fun useSkill(avatar: PartyAvatar, longPress: Boolean) {
+    private fun useSkill(avatar: PartyAvatar, longPress: Boolean, moving: Boolean = false): Boolean {
         val cd = (if (longPress) avatar.skillHoldCd.takeIf { it > 0 } ?: avatar.skillCd else avatar.skillCd) * 1000
         lastSkill[avatar.name]?.let { last -> runtime.delay(((last + cd.toLong()) - nowMs()).coerceAtLeast(0)) }
+        if (!guardInput(moving)) return false
         // 长按分片等待，停止时 finally 保证抬起战技触点。
         if (longPress) {
-            guardInput()
             requireInput(input.holdButton(GameButton.Skill).succeeded, "长按战技")
-            try { runtime.delay(1200) } finally { input.releaseButton(GameButton.Skill) }
+            try {
+                runtime.delay(1200)
+            } finally {
+                if (!input.releaseButton(GameButton.Skill).succeeded) throw TouchReleaseException()
+            }
         } else {
-            guardInput()
             requireInput(input.tapButton(GameButton.Skill).succeeded, "战技")
         }
         lastSkill[avatar.name] = nowMs()
         runtime.delay(800)
+        return true
     }
 
-    private fun switchTo(name: String): Boolean {
-        if (name in failedSwitchAvatars) return false
-        val before = snapshot()
+    private fun switchTo(name: String, moving: Boolean): Boolean {
+        val before = snapshot(moving) ?: return false
         if (name !in before.names) {
             // 仅在完整队伍已识别且三个可见头像恰好为其余队员时推断当前角色。
             if (team.size == 4 && team.map { it.name }.toSet() == before.names + name) {
@@ -159,47 +169,91 @@ class PathingParty(
             fail("队伍发生变化或无法确认当前角色，请重新开始路线")
         }
         if (team.isNotEmpty() && !team.map { it.name }.containsAll(before.names)) fail("队伍已变化，请重新开始路线")
-        return switchVisible(before, name) != null
+        return switchVisible(before, name, moving) != null
     }
 
-    private fun switchVisible(before: PartySnapshot, name: String): PartySnapshot? {
+    private fun switchVisible(before: PartySnapshot, name: String, moving: Boolean = false): PartySnapshot? {
         lastSwitch?.let { runtime.delay((1200 - (nowMs() - it)).coerceAtLeast(0)) }
         val target = before.visible.first { it.avatar.name == name }
         val rect = target.bounds
-        repeat(3) {
-            guardInput()
+        repeat(3) { attempt ->
+            if (!guardInput(moving)) return null
             requireInput(input.tapNative(rect.left + rect.width / 2, rect.top + rect.height / 2).succeeded, "切人")
             // 等待切人动画及队伍栏重排稳定后，再识别原来隐藏的第四人。
             runtime.delay(700)
-            val after = snapshot()
+            val after = snapshot(moving) ?: return null
             if (after.switchedFrom(before, name)) {
                 lastSwitch = nowMs()
                 return after
             }
             if (after.names != before.names) fail("切人后队伍不一致，停止当前路线")
-            runtime.delay(700)
+            if (attempt < 2) runtime.delay(700)
         }
         failedSwitchAvatars += name
         log("切换角色「$name」失败，可能已经死亡，本条路线后续不再尝试切换该角色")
         return null
     }
 
-    private fun snapshot(): PartySnapshot {
+    // 每次重新取证，头像识别和触控复核都必须经过路线让行与重定位。
+    private fun groundFrame(moving: Boolean): CapturedBgrFrame? {
+        val confirmation = GroundConfirmation()
+        val deadline = nowMs() + 3_000
+        var first = true
+        while (true) {
+            val remaining = deadline - nowMs()
+            if (remaining <= 0) break
+            val guarded = nextWorldFrame(minOf(LocationReport.FRESH_FRAME_TIMEOUT_MS, remaining))
+            val frame = guarded.frame
+            var keep = false
+            try {
+                if (guarded.yielded) {
+                    yielded = true
+                    if (moving) return null
+                    confirmation.invalidate()
+                }
+                val ready = if (vision.motionAvailable) confirmation.observe(frame, vision) else !moving
+                if (ready && nowMs() <= deadline) {
+                    keep = true
+                    return frame
+                }
+            } finally {
+                if (!keep) frame.bgr.release()
+            }
+            if (!first) {
+                if (moving) return null
+                runtime.delay(minOf(100, deadline - nowMs()))
+            }
+            first = false
+        }
+        if (moving) return null
+        throw RetryException("队伍操作等待确认地面超时")
+    }
+
+    private fun snapshot(moving: Boolean): PartySnapshot? {
         repeat(4) {
-            val frame = runtime.nextFrame(1000)
-            if (frame != null) try {
-                if (vision.isInMainUi(frame.bgr)) recognition.recognize(frame.bgr)?.let { return it }
+            val frame = groundFrame(moving) ?: return null
+            try {
+                recognition.recognize(frame.bgr)?.let { return it }
             } finally { frame.bgr.release() }
             runtime.delay(250)
         }
         fail("无法识别队伍头像，请确认单人四人队伍、主界面无遮挡且头像区域已标定")
     }
 
-    private fun requireInput(success: Boolean, action: String) { if (!success) fail("$action 触控失败或按钮未标定") }
+    private fun requireInput(success: Boolean, action: String) {
+        if (success) return
+        input.revokeOrFail()
+        throw RouteAbortException("$action 触控失败或按钮未标定，地图追踪已终止。")
+    }
+
     private fun fail(message: String): Nothing = throw HandledException(message)
 
-    private fun guardInput() {
-        if (beforeInput?.invoke() == true) yielded = true
+    private fun guardInput(moving: Boolean = false): Boolean {
+        val frame = groundFrame(moving) ?: return false
+        frame.bgr.release()
+        if (moving) input.releaseAll()
+        runtime.checkActive()
+        return true
     }
 
     companion object {

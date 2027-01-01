@@ -341,11 +341,66 @@ class PathExecutorRouteYieldTest {
     }
 
     @Test
+    fun `denied preparation switch aborts the batch before the next segment`() {
+        val h = Harness(List(28) { FrameState() }, guardian = "七七")
+        h.touch.tapResult = false
+        val next = h.route.waypoints.first().copy(kind = WaypointKind.Teleport)
+        val result = h.executor.execute(h.route.copy(waypoints = h.route.waypoints + next))
+        assertTrue(h.events.toString(), result.abortBatch)
+        assertEquals(listOf("tap:15:5", "revoke"), h.events.filterNot { it == "releaseAllAndWait" })
+    }
+
+    @Test
+    fun `unknown preparation exhausts two counted three second attempts without input`() {
+        val h = Harness(List(80) { FrameState(motion = MotionStatus.Unknown) }, walker = "甲")
+        val start = h.nowMs()
+        val result = h.executor.execute(h.route)
+        assertFalse(result.isSuccess)
+        assertFalse(result.abortBatch)
+        assertEquals(6_100L, h.nowMs() - start)
+        assertTrue(h.events.toString(), h.events.all { it == "releaseAllAndWait" })
+    }
+
+    @Test
+    fun `unavailable or unknown during movement leaves ordinary walking uninterrupted`() {
+        for (available in listOf(false, true)) {
+            val h = Harness(List(26) { FrameState(
+                distance = 12f,
+                motion = if (it < 7) MotionStatus.Ground else MotionStatus.Unknown,
+                atTarget = it >= 12,
+            ) }, guardian = "七七", walker = "甲")
+            h.motionAvailable = available
+            assertTrue(h.executor.execute(h.route).isSuccess)
+            assertEquals(listOf("tap:15:5"), h.events.filter { it.startsWith("tap:") && it != "tap:90:90" })
+            val walking = h.events.subList(h.events.indexOf("padHold"), h.events.lastIndexOf("padHold") + 1)
+            assertFalse(h.events.toString(), "releaseAllAndWait" in walking)
+        }
+    }
+
+    @Test
+    fun `capture session changes during switch guard revoke before dispatch`() {
+        val h = Harness(List(4) { FrameState() } + FrameState(session = 2), guardian = "七七")
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertEquals(listOf("revoke"), h.events.filterNot { it == "releaseAllAndWait" })
+    }
+
+    @Test
+    fun `walker waits for two moving ground frames and can switch after swimming`() {
+        val h = Harness(List(38) { FrameState(
+            motion = if (it in 7..9) MotionStatus.Swim else MotionStatus.Ground,
+            atTarget = it >= 26,
+        ) }, walker = "甲")
+        assertTrue(h.executor.execute(h.route).isSuccess)
+        val taps = h.events.indices.filter { h.events[it] == "tap:15:5" }
+        assertEquals(h.events.toString(), 4, taps.size)
+        assertTrue(h.events.toString(), h.events.indexOf("locate:11") in 1 until taps[1])
+    }
+
+    @Test
     fun `failed guardian switch cannot request review with the pre-switch ground frame`() {
-        val states = List(26) { FrameState(
-            distance = if (it == 4) 8f else 100f,
-            motion = if (it == 12) MotionStatus.Unknown else MotionStatus.Ground,
-            atTarget = it >= 13,
+        val states = List(38) { FrameState(
+            motion = if (it == 22) MotionStatus.Unknown else MotionStatus.Ground,
+            atTarget = it >= 23,
         ) }
         val h = Harness(states, review = true, guardian = "甲")
         val result = h.executor.execute(h.route)
@@ -356,36 +411,34 @@ class PathExecutorRouteYieldTest {
 
     @Test
     fun `walking avatar snapshot interrupts consecutive ground even when already active`() {
-        val states = List(20) { FrameState(
-            motion = if (it == 5) MotionStatus.Unknown else MotionStatus.Ground,
-            atTarget = it >= 7,
+        val states = List(24) { FrameState(
+            atTarget = it >= 11,
         ) }
         val h = Harness(states, review = true, walker = "七七")
         assertTrue(h.executor.execute(h.route).abortBatch)
-        assertTrue(h.events.toString(), "locate:7" in h.events)
+        assertTrue(h.events.toString(), "locate:9" in h.events)
         assertFalse("reopen" in h.events)
     }
 
     @Test
     fun `guardian snapshot breaks ground confirmation until two new walking frames during cooldown`() {
-        val states = List(22) { FrameState(motion = if (it == 5) MotionStatus.Swim else MotionStatus.Ground,
-            atTarget = it >= 9) }
-        for (holds in 2..3) {
+        val states = List(31) { FrameState(atTarget = it >= 17) }
+        for (holds in 3..4) {
             val h = Harness(states, review = true, guardian = "七七", unknownAt = holds)
             val result = h.executor.execute(h.route)
-            assertTrue(h.events.toString(), "tap:80:80" in h.events)
-            assertEquals(h.events.toString(), holds == 3, "reopen" in h.events)
-            assertEquals(holds == 2, result.abortBatch)
-            assertEquals(holds == 3, result.isSuccess)
+            assertTrue(h.events.toString(), "tap:75:75" in h.events)
+            assertEquals(h.events.toString(), holds == 4, "reopen" in h.events)
+            assertEquals(holds == 3, result.abortBatch)
+            assertEquals(holds == 4, result.isSuccess)
         }
     }
 
     @Test
     fun `guardian skill cannot resume movement into a protected page`() {
-        val h = Harness(List(7) { FrameState() } + FrameState(bigMap = true), guardian = "七七")
+        val h = Harness(List(13) { FrameState() } + FrameState(bigMap = true), guardian = "七七")
         assertTrue(h.executor.execute(h.route).abortBatch)
-        assertTrue(h.events.toString(), "tap:80:80" in h.events)
-        assertEquals(h.events.toString(), 1, h.events.count { it == "padHold" })
+        assertTrue(h.events.toString(), "tap:75:75" in h.events)
+        assertEquals(h.events.toString(), 2, h.events.count { it == "padHold" })
     }
 
     @Test
@@ -806,7 +859,9 @@ class PathExecutorRouteYieldTest {
             referenceSize = IntSize(100, 100),
             miniMap = null,
             joystick = JoystickLayout(50, 50, 10),
-            buttons = GameButton.entries.associateWith { ControlPoint(80, 80) },
+            buttons = GameButton.entries.associateWith {
+                if (it == GameButton.Skill) ControlPoint(75, 75) else ControlPoint(80, 80)
+            },
             pickup = ControlPoint(90, 90),
         )
         private val input = GameInput(layout, 100, 100, touch)
