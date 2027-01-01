@@ -1,6 +1,7 @@
 package com.bettergi.pocket.pathing.input
 
 import com.bettergi.pocket.input.DispatchReceipt
+import com.bettergi.pocket.input.GadgetTap
 import com.bettergi.pocket.input.InputGesture
 import com.bettergi.pocket.input.InputSession
 import java.util.concurrent.TimeUnit
@@ -20,8 +21,8 @@ class AccessibilityTouchClient(
 
     override val permitActive get() = session.isActive()
 
-    override fun tapReceipt(x: Int, y: Int, durationMs: Long) =
-        receipt(InputGesture.Tap(x, y, durationMs))
+    override fun tapReceipt(x: Int, y: Int, durationMs: Long, gadget: GadgetTap?) =
+        receipt(InputGesture.Tap(x, y, durationMs, gadget))
 
     override fun tap(x: Int, y: Int, durationMs: Long): Boolean =
         dispatch(InputGesture.Tap(x, y, durationMs))

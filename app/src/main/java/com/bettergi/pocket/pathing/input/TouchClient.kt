@@ -1,6 +1,7 @@
 package com.bettergi.pocket.pathing.input
 
 import com.bettergi.pocket.input.DispatchReceipt
+import com.bettergi.pocket.input.GadgetTap
 
 /**
  * 地图追踪发到无障碍进程的触控指令。坐标都是原生屏幕像素。
@@ -14,7 +15,7 @@ interface TouchClient {
     fun tap(x: Int, y: Int, durationMs: Long): Boolean
     val permitActive: Boolean get() = true
     /** 旧接口的布尔结果无法证明系统是否已受理。 */
-    fun tapReceipt(x: Int, y: Int, durationMs: Long): DispatchReceipt {
+    fun tapReceipt(x: Int, y: Int, durationMs: Long, gadget: GadgetTap? = null): DispatchReceipt {
         tap(x, y, durationMs)
         return DispatchReceipt.UNKNOWN
     }

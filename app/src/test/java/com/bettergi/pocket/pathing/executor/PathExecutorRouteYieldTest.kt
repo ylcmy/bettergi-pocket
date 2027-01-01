@@ -2,6 +2,7 @@ package com.bettergi.pocket.pathing.executor
 
 import com.bettergi.pocket.capture.CapturedBgrFrame
 import com.bettergi.pocket.input.DispatchReceipt
+import com.bettergi.pocket.input.GadgetTap
 import com.bettergi.pocket.pathing.model.RetryException
 import com.bettergi.pocket.input.ForegroundReason
 import com.bettergi.pocket.input.ForegroundState
@@ -1298,6 +1299,7 @@ class PathExecutorRouteYieldTest {
             assertEquals(text, GadgetState.Unknown, ready.copy(ocr = text).state())
             assertEquals(text, GadgetState.Unknown, equipped.copy(ocr = text).state())
         }
+        assertEquals(GadgetState.Unknown, equipped.copy(ocr = "100.000000000000001").state())
         assertEquals(GadgetState.Cooling(100.0), equipped.copy(ocr = "100").state())
         assertEquals(GadgetState.Cooling(2.5), equipped.copy(ocr = "2,5").state())
         assertEquals(GadgetState.Cooling(0.1), equipped.copy(ocr = "0.1").state())
@@ -1506,15 +1508,55 @@ class PathExecutorRouteYieldTest {
         }
     }
 
-    @Test fun `gadget observes delayed effect only within 500 ms of receipt including release`() {
+    @Test fun `gadget both entries carry the original frame limit and exclusive point deadline`() {
+        for ((param, limit) in listOf("0" to 10600L, "0.25" to 10349L, null to 10700L)) {
+            val h = if (param == null) Harness(List(80) { FrameState(atTarget = it >= 6) }, timer = 2000)
+                else gadgetHarness(param)
+            h.readGadget = {
+                if (h.requests == 0) ready.also { h.advance(50) }
+                else GadgetEvidence(equipped = true, ocr = "2")
+            }
+            assertTrue(h.executor.execute(h.route).isSuccess)
+            assertEquals(1, h.requests)
+            assertEquals(limit, h.touch.validThrough)
+        }
+    }
+
+    @Test fun `gadget accepted without dispatch time aborts and releases`() {
+        val h = gadgetHarness()
+        h.readGadget = { ready }
+        h.touch.omitTime = true
+        assertTrue(h.executor.execute(h.route).abortBatch)
+        assertEquals(null, h.executor.lastGadgetAtMs)
+        assertTrue("revoke" in h.events)
+    }
+
+    @Test fun `gadget delayed receipt cannot extend effect observation`() {
+        val h = gadgetHarness()
+        var dispatched = 0L
+        h.readGadget = {
+            if (h.requests == 0) ready else GadgetEvidence(equipped = true, ocr = "2")
+        }
+        h.touch.onTap = {
+            if (h.requests == 1 && dispatched == 0L) {
+                dispatched = h.nowMs()
+                h.advance(501)
+            }
+        }
+        assertTrue(h.executor.execute(h.route).isSuccess)
+        assertEquals(dispatched, h.executor.lastGadgetAtMs)
+        assertTrue(h.logs.any { "生效未确认" in it })
+    }
+
+    @Test fun `gadget observes delayed effect only within 500 ms of dispatch including receipt and release`() {
         for (elapsed in listOf(500L, 501L)) {
             val h = gadgetHarness()
-            var receipt = 0L
+            var dispatched = 0L
             h.touch.onTap = {
-                if (h.requests == 1 && receipt == 0L) {
+                if (h.requests == 1 && dispatched == 0L) {
+                    dispatched = h.nowMs()
                     h.advance(100)
-                    receipt = h.nowMs()
-                    h.touch.onRelease = { h.advance(200); h.touch.onRelease = {} }
+                    h.touch.onRelease = { h.advance(100); h.touch.onRelease = {} }
                 }
             }
             var observations = 0
@@ -1525,7 +1567,7 @@ class PathExecutorRouteYieldTest {
                 }
             }
             assertTrue(h.executor.execute(h.route).isSuccess)
-            assertEquals(receipt, h.executor.lastGadgetAtMs)
+            assertEquals(dispatched, h.executor.lastGadgetAtMs)
             assertEquals(1, h.requests)
             val expected = if (elapsed == 500L) "生效已确认" else "生效未确认"
             assertTrue(h.logs.toString(), h.logs.any { expected in it })
@@ -1705,12 +1747,16 @@ class PathExecutorRouteYieldTest {
         override fun zhongliSkillVisible(frame: Mat): Boolean = false
     }
 
-    private class RecordingTouchClient(private val events: MutableList<String>) : TouchClient {
+    private class RecordingTouchClient(private val events: MutableList<String>, val nowMs: () -> Long) : TouchClient {
         var deny: String? = null
         var receipt: DispatchReceipt? = DispatchReceipt.ACCEPTED
         override var permitActive = true
-        override fun tapReceipt(x: Int, y: Int, durationMs: Long): DispatchReceipt {
-            val explicit = receipt ?: return super.tapReceipt(x, y, durationMs)
+        var validThrough: Long? = null
+        var omitTime = false
+        override fun tapReceipt(x: Int, y: Int, durationMs: Long, gadget: GadgetTap?): DispatchReceipt {
+            val explicit = receipt ?: return super.tapReceipt(x, y, durationMs, gadget)
+            validThrough = gadget?.validThroughMs
+            if (!omitTime && explicit == DispatchReceipt.ACCEPTED) gadget?.dispatchedAtMs = nowMs()
             tap(x, y, durationMs)
             return explicit
         }
@@ -1781,7 +1827,7 @@ class PathExecutorRouteYieldTest {
         var motionAvailable by scripted::motionAvailable
         var onMotion by scripted::onMotion
         private val vision = overrideVision ?: scripted
-        val touch = RecordingTouchClient(events)
+        val touch = RecordingTouchClient(events, ::nowMs)
         private var nowNs = 10_000L * 1_000_000L
         fun nowMs() = nowNs / 1_000_000L
         var connection = "connection"

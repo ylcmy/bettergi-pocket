@@ -140,6 +140,23 @@ class InputPermitAuthorityTest {
     }
 
     @Test
+    fun `gadget budget lift is not a tap and restore rechecks time after the final guard`() {
+        val authority = InputPermitAuthority()
+        authority.connect()
+        val permit = authority.open(InputTask.PATHING, 1L).permit!!
+        val gadget = GadgetTap(500)
+        var now = 500L
+        val lift = authority.dispatch(permit, gadget, { now }, { true }, budgetLift = true) { true }
+        assertEquals(DispatchReceipt.ACCEPTED, lift.receipt)
+        assertEquals(null, gadget.dispatchedAtMs)
+
+        val restore = authority.dispatch(permit, gadget, { now }, { now++; true }) { error("expired tap") }
+        assertEquals(DispatchReceipt.NOT_ACCEPTED, restore.receipt)
+        assertFalse(restore.reachedSystem)
+        assertEquals(null, gadget.dispatchedAtMs)
+    }
+
+    @Test
     fun `failed final precondition rejects without reaching system or revoking permit`() {
         val authority = InputPermitAuthority(newConnectionId = { "conn-1" })
         authority.connect()

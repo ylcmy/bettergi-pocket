@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicLong
 sealed interface InputGesture {
     val kind: String
 
-    data class Tap(val x: Int, val y: Int, val durationMs: Long = 50L) : InputGesture {
+    data class Tap(val x: Int, val y: Int, val durationMs: Long = 50L, val gadget: GadgetTap? = null) : InputGesture {
         override val kind: String = "tap"
     }
 
@@ -518,8 +518,12 @@ class MainInputChannel(
             submitRpc(
                 action = { bridge.dispatch(request.session.permit, request.gesture, request.envelope) },
                 onFailure = { DispatchReceipt.UNKNOWN },
-            ) { receipt ->
+            ) { result ->
                 inFlight = null
+                val gadget = (request.gesture as? InputGesture.Tap)?.gadget
+                val receipt = if (result == DispatchReceipt.ACCEPTED && gadget != null && gadget.dispatchedAtMs == null) {
+                    DispatchReceipt.UNKNOWN
+                } else result
                 handleDispatchFinished(request.session, receipt)
                 request.result.complete(receipt)
             }

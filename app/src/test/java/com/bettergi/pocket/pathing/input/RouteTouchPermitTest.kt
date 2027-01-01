@@ -1,10 +1,12 @@
 package com.bettergi.pocket.pathing.input
 
 import com.bettergi.pocket.input.DispatchReceipt
+import com.bettergi.pocket.input.GadgetTap
 import com.bettergi.pocket.input.InputBatch
 import com.bettergi.pocket.input.InputBridge
 import com.bettergi.pocket.input.InputGesture
 import com.bettergi.pocket.input.InputPermit
+import com.bettergi.pocket.input.InputPermitAuthority
 import com.bettergi.pocket.input.InputTask
 import com.bettergi.pocket.input.MainInputChannel
 import com.bettergi.pocket.input.PermitGrant
@@ -114,18 +116,7 @@ class RouteTouchPermitTest {
                 override fun dispatch(permit: InputPermit, gesture: InputGesture) = receipt
             })
             try {
-                val session = channel.open(InputTask.PATHING)!!
-                val rotating = RotatingTouchClient { null }
-                rotating.replace(PassthroughTouchClient(object : PassthroughOverlay {
-                    override fun prepareArea(x1: Int, y1: Int, x2: Int, y2: Int) = true
-                    override fun restore() = Unit
-                }, AccessibilityTouchClient(session), object : MainThreadExecutor {
-                    override fun isMain() = false
-                    override fun postDelayed(delayMs: Long, task: () -> Unit): Boolean {
-                        task()
-                        return true
-                    }
-                }, { true }))
+                val rotating = overlayTouch(channel) { true }
                 assertEquals(receipt, rotating.tapReceipt(1, 2, 50))
                 assertEquals(receipt == DispatchReceipt.ACCEPTED, rotating.permitActive)
                 assertTrue(rotating.revokePermitAndRelease())
@@ -135,6 +126,71 @@ class RouteTouchPermitTest {
                 channel.close()
             }
         }
+    }
+
+    @Test
+    fun `gadget expiry after passthrough and queue is rejected before system dispatch`() {
+        for (queued in listOf(200L, 201L)) {
+            var now = 1000L
+            val permits = InputPermitAuthority(newConnectionId = { "conn" })
+            permits.connect()
+            var calls = 0
+            var reached: Boolean? = null
+            val channel = MainInputChannel(object : RecordingBridge() {
+                override fun dispatch(permit: InputPermit, gesture: InputGesture): DispatchReceipt {
+                    permits.open(permit.task, permit.batchId)
+                    now += queued
+                    val tap = gesture as InputGesture.Tap
+                    val attempt = permits.dispatch(permit, tap.gadget, { now }, { true }) {
+                        calls++
+                        now += 600
+                        true
+                    }
+                    reached = attempt.reachedSystem
+                    return attempt.receipt
+                }
+            })
+            try {
+                val touch = overlayTouch(channel) { now += 300; true }
+                val gadget = GadgetTap(1500)
+                val receipt = touch.tapReceipt(1, 2, 50, gadget)
+                val accepted = queued == 200L
+                assertEquals(if (accepted) DispatchReceipt.ACCEPTED else DispatchReceipt.NOT_ACCEPTED, receipt)
+                assertEquals(accepted, reached)
+                assertEquals(if (accepted) 1 else 0, calls)
+                assertEquals(if (accepted) 1500L else null, gadget.dispatchedAtMs)
+            } finally {
+                channel.close()
+            }
+        }
+    }
+
+    @Test
+    fun `gadget accepted without timestamp is unknown on the ordered channel`() {
+        val channel = MainInputChannel(RecordingBridge())
+        try {
+            val touch = overlayTouch(channel) { true }
+            assertEquals(DispatchReceipt.UNKNOWN, touch.tapReceipt(1, 2, 50, GadgetTap(1500)))
+            assertFalse(touch.permitActive)
+        } finally {
+            channel.close()
+        }
+    }
+
+    private fun overlayTouch(channel: MainInputChannel, awaitWindowUpdate: () -> Boolean): RotatingTouchClient {
+        val session = channel.open(InputTask.PATHING)!!
+        val rotating = RotatingTouchClient { null }
+        rotating.replace(PassthroughTouchClient(object : PassthroughOverlay {
+            override fun prepareArea(x1: Int, y1: Int, x2: Int, y2: Int) = true
+            override fun restore() = Unit
+        }, AccessibilityTouchClient(session), object : MainThreadExecutor {
+            override fun isMain() = false
+            override fun postDelayed(delayMs: Long, task: () -> Unit): Boolean {
+                task()
+                return true
+            }
+        }, awaitWindowUpdate))
+        return rotating
     }
 
     private open class RecordingBridge : InputBridge {
