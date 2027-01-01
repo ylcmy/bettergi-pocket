@@ -437,9 +437,6 @@ class MapTeleport(
         while (pollsLeft-- > 0) {
             val frame = runtime.nextFrameInSession(200) ?: continue
             try {
-                if (calibration != null && (!bigMap.isOpen(frame.bgr) || bigMap.isRegionPanelOpen(frame.bgr))) {
-                    throw RouteAbortException("等待传送面板时页面异常，地图追踪已终止。")
-                }
                 val button = bigMap.teleportButton(frame.bgr)
                 if (button != null) {
                     val identity = bigMap.teleportIdentity(frame.bgr)
@@ -455,6 +452,9 @@ class MapTeleport(
                     log("传送请求已确认")
                     runtime.delay(30)
                     return
+                }
+                if (calibration != null && (!bigMap.isOpen(frame.bgr) || bigMap.isRegionPanelOpen(frame.bgr))) {
+                    throw RouteAbortException("等待传送面板时页面异常，地图追踪已终止。")
                 }
                 if (!panelOnly && rowTaps < MAX_ROW_TAPS && (calibration != null || bigMap.isOpen(frame.bgr))) {
                     val rows = bigMap.teleportRows(frame.bgr).sortedWith(compareBy({ it.y }, { it.x }))

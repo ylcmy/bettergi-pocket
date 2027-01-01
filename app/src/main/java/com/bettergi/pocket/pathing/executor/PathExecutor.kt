@@ -155,7 +155,7 @@ class PathExecutor(
                                 } else if (waypoint.action != PathAction.UpDownGrabLeaf) {
                                     moveTo(waypoint, segment.getOrNull(pointIndex - 1))
                                 }
-                                if (waypoint.moveMode == MoveMode.Fly && waypoint.action == PathAction.StopFlying) {
+                                if (waypoint.action == PathAction.StopFlying) {
                                     stopFlying(waypoint)
                                 }
                                 if (PathingRoutes.isTargetPoint(waypoint)) {
@@ -451,11 +451,9 @@ class PathExecutor(
                         if (forcedRecovery || abs(newest.x - older.x) + abs(newest.y - older.y) < 3f) {
                             if (forcedRecovery) log("调试：在当前路线线程内触发一次卡死回退")
                             history.clear()
-                            if (vision.motionAvailable) {
-                                input.releaseAll()
-                                sprintHeld = false
-                                aligned = false
-                            }
+                            input.releaseAll()
+                            sprintHeld = false
+                            aligned = false
                             recoveryInterrupted = false
                             val stuckPosition = recoveryPosition(::recoveryFix) ?: continue
                             if (inTrap >= 2) throw RetryException("此路线出现3次卡死，重试一次路线或放弃此路线！")

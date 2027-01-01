@@ -441,7 +441,17 @@ class DirectTeleportTest : PathingFrameSource, BigMapUi, TouchClient {
             if (sequence >= changeSessionAt || poll == disconnectAt) 8L else 7L, ms)
     }
 
-    override fun isOpen(frame: Mat) = page == Page.Map || page == Page.Both
+    private var panelHidesMap = false
+    @Test fun directPanelStillWinsWhenItCoversMapControls() {
+        stable = true
+        panelHidesMap = true
+        loading = listOf(Page.World, Page.World)
+        assertTrue(execute(point).isSuccess)
+        assertEquals(listOf(miniMap, click, button), taps)
+    }
+
+    override fun isOpen(frame: Mat) = (page == Page.Map || page == Page.Both) &&
+        !(panelHidesMap && taps.lastOrNull() == click)
     override fun isWorldUi(frame: Mat) = page == Page.World || page == Page.Both
     override fun mapCloseButton(frame: Mat) = null
     override fun zoomLevel(frame: Mat) = 2.0

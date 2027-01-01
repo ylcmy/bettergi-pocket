@@ -855,6 +855,14 @@ class PathExecutorRouteYieldTest {
     }
 
     @Test
+    fun `plunge action with default walking mode still checks actual flight`() {
+        val h = Harness(listOf(FrameState(atTarget = true)) + List(2) { FrameState(motion = MotionStatus.Fly) } +
+            List(20) { FrameState() }, stopFlying = true)
+        assertTrue(h.executor.execute(h.route).isSuccess)
+        assertEquals(1, h.events.count { it == "tap:70:70" })
+    }
+
+    @Test
     fun `plunge needs two fly frames then waits for two matching landing frames without jumps`() {
         for (params in listOf(null, "500")) {
             for (landing in listOf(MotionStatus.Ground, MotionStatus.Climb, MotionStatus.Swim)) {
@@ -1046,6 +1054,7 @@ class PathExecutorRouteYieldTest {
             val result = h.executor.execute(h.route.copy(waypoints = h.route.waypoints + h.route.waypoints))
             assertTrue("locate:$fix" in h.events)
             assertTrue(result.isSuccess)
+            assertEquals("releaseAllAndWait", h.events[h.events.indexOf("locate:$fix") - 1])
             val afterFix = h.events.dropWhile { it != "locate:$fix" }.drop(1)
             assertEquals(if (available) "locate:${fix + 2}" else "releaseAllAndWait", afterFix.first())
             assertEquals(if (available) 10 else 9, h.events.count { it == "padHold" })
@@ -1225,7 +1234,7 @@ class PathExecutorRouteYieldTest {
             joystick = JoystickLayout(50, 50, 10),
             buttons = GameButton.entries.associateWith {
                 when {
-                    mode == MoveMode.Fly && it == GameButton.Attack -> ControlPoint(70, 70)
+                    (mode == MoveMode.Fly || stopFlying) && it == GameButton.Attack -> ControlPoint(70, 70)
                     it == GameButton.Skill -> ControlPoint(75, 75)
                     else -> ControlPoint(80, 80)
                 }
