@@ -32,6 +32,7 @@ import com.bettergi.pocket.pathing.vision.GadgetState
 import com.bettergi.pocket.pathing.vision.MotionStatus
 import com.bettergi.pocket.pathing.vision.PathingVision
 import com.bettergi.pocket.pathing.party.PathingParty
+import java.math.BigDecimal
 import java.util.concurrent.CancellationException
 import kotlin.math.abs
 import org.opencv.core.Mat
@@ -718,17 +719,26 @@ class PathExecutor(
     }
 
     private fun useGadget(waypoint: WaypointForTrack, requests: MutableSet<Int>) {
+        val start = nowMs()
         checkGadgetPermit()
         val param = waypoint.actionParams.orEmpty().trim()
-        if (param.isNotEmpty() && !param.equals("not_wait", ignoreCase = true) &&
-            param.toDoubleOrNull()?.let { it.isFinite() && it >= 0 } != true) {
-            return log("小道具参数无效，跳过")
+        val seconds = when {
+            param.isEmpty() -> BigDecimal.valueOf(100)
+            param.equals("not_wait", ignoreCase = true) -> BigDecimal.ZERO
+            else -> param.toBigDecimalOrNull()?.takeIf { it.signum() >= 0 && it.toDouble().isFinite() }
+                ?: return log("小道具参数无效，跳过")
+        }
+        val deadline = when {
+            seconds.signum() == 0 -> null
+            seconds >= BigDecimal.valueOf(Long.MAX_VALUE - start, 3) -> Long.MAX_VALUE
+            else -> start + seconds.movePointRight(3).toLong()
         }
         if (!vision.gadgetAvailable || !vision.motionAvailable) return log("小道具未标定，跳过")
         val ground = GroundConfirmation()
-        val state = readGadget(waypoint, ground)
+        val state = readGadget(waypoint, ground, deadline = deadline)
         if (state != GadgetState.Ready) return log("小道具状态 $state，跳过")
         checkGadgetPermit()
+        if (deadline != null && nowMs() >= deadline) return log("小道具等待超时，跳过")
         requests.add(activePoint)
         val receipt = try {
             input.tapGadget()
@@ -760,32 +770,88 @@ class PathExecutor(
         waypoint: WaypointForTrack,
         ground: GroundConfirmation,
         dispatched: Long? = null,
+        deadline: Long? = null,
     ): GadgetState {
         fun fresh(frame: CapturedBgrFrame): Boolean {
             val now = nowMs()
             return runtime.isLatestFrame(frame) && now - frame.arrivalElapsedMs in 0L..500L &&
-                (dispatched == null || now - dispatched <= 500)
+                (deadline == null || now < deadline) && (dispatched == null || now - dispatched <= 500)
         }
 
         var confirmingZero = false
+        var previous: BigDecimal? = null
+        var previousArrival = 0L
+        var waits = 0
+        var wakeAt = 0L
         while (true) {
-            val timeout = if (dispatched == null) 500L else dispatched + 500 - nowMs()
+            checkGadgetPermit()
+            val left = wakeAt - nowMs()
+            if (left > 0) {
+                try {
+                    runtime.delay(minOf(LocationReport.FRAME_INTERVAL_MS, left))
+                } catch (e: CancellationException) {
+                    input.revokeOrFail()
+                    throw e
+                }
+                checkGadgetPermit()
+            }
+            val timeout = when {
+                dispatched != null -> 500L - (nowMs() - dispatched)
+                deadline != null -> minOf(500L, deadline - nowMs())
+                else -> 500L
+            }
             if (timeout <= 0) return GadgetState.Unknown
             val guarded = routeGuard.nextGuardedFrame(timeout, allowTimeout = true) ?: return GadgetState.Unknown
+            // 预算耗尽只禁止使用道具，不能跳过让行后的路线重定位。
+            val expired = deadline != null && nowMs() >= deadline
             val frame = checkWaypointWorld(waypoint, guarded).frame
             try {
                 checkGadgetPermit()
-                if (guarded.yielded || !fresh(frame) || vision.isCookingPage(frame.bgr) ||
+                if (expired) return GadgetState.Unknown
+                if (guarded.yielded) {
+                    if (deadline == null) return GadgetState.Unknown
+                    ground.invalidate()
+                    confirmingZero = false
+                    previous = null
+                    wakeAt = 0L
+                }
+                if (!fresh(frame) || vision.isCookingPage(frame.bgr) ||
                     vision.calibratedCloseControl(frame.bgr) != null) return GadgetState.Unknown
                 val confirmed = ground.observe(frame, vision)
                 if (ground.status != MotionStatus.Ground) return GadgetState.Unknown
-                if (!confirmed || dispatched != null && frame.arrivalElapsedMs < dispatched) continue
+                if (!confirmed || frame.arrivalElapsedMs < wakeAt ||
+                    dispatched != null && frame.arrivalElapsedMs < dispatched) continue
                 checkGadgetPermit()
                 val evidence = vision.gadgetEvidence(frame.bgr)
                 checkGadgetPermit()
                 if (!fresh(frame)) return GadgetState.Unknown
                 val state = evidence.state()
                 if (dispatched != null && state !is GadgetState.Cooling) continue
+                if (state is GadgetState.Cooling && deadline != null) {
+                    val now = nowMs()
+                    val remaining = deadline - now
+                    val display = checkNotNull(evidence.ocr).trim().replace(',', '.').toBigDecimal()
+                    val cooldown = display.movePointRight(3)
+                    if (cooldown > remaining.toBigDecimal() || waits >= 2) return state
+                    val first = previous
+                    if (first == null) {
+                        previous = display
+                        previousArrival = frame.arrivalElapsedMs
+                        val tick = if (display.scale() == 0) 1000L else LocationReport.FRAME_INTERVAL_MS
+                        wakeAt = now + minOf(tick, remaining)
+                    } else {
+                        val elapsed = BigDecimal.valueOf(frame.arrivalElapsedMs - previousArrival, 3)
+                        // 两次显示各有半个末位的舍入误差，保留 OCR 末尾的零。
+                        val error = (first - display - elapsed).abs()
+                        if (elapsed.signum() <= 0 || display >= first ||
+                            error + error > first.ulp() + display.ulp()) return GadgetState.Unknown
+                        waits++
+                        previous = null
+                        ground.invalidate()
+                        wakeAt = now + minOf(cooldown.toLong() + 100, remaining)
+                    }
+                    continue
+                }
                 if (!evidence.needsConfirmation || confirmingZero) return state
                 confirmingZero = true
             } finally {

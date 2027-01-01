@@ -1161,6 +1161,166 @@ class PathExecutorRouteYieldTest {
     private fun gadgetHarness(param: String = "0") =
         Harness(List(80) { FrameState(atTarget = true) }, gadget = true, params = param)
 
+    @Test fun `gadget waits for verified cooldown then uses only fresh ready`() {
+        for (param in listOf("", "1.5", "1e300", "0", "not_wait", "0.5")) {
+            val h = gadgetHarness(param)
+            val times = mutableListOf<Long>()
+            h.readGadget = {
+                if (h.requests > 0) GadgetEvidence(equipped = true, ocr = "3") else {
+                    times += h.nowMs()
+                    when (times.size) {
+                        1 -> GadgetEvidence(equipped = true, ocr = "1,0")
+                        2 -> GadgetEvidence(equipped = true, ocr = "0.9")
+                        else -> ready
+                    }
+                }
+            }
+            assertTrue(h.executor.execute(h.route).isSuccess)
+            val wait = param in listOf("", "1.5", "1e300")
+            assertEquals(param, if (wait) 1 else 0, h.requests)
+            assertEquals(param, if (wait) listOf(0L, 100L, 1100L) else listOf(0L), times.map { it - times.first() })
+        }
+    }
+
+    @Test fun `gadget compares capture arrivals with both displayed precisions and waits at most twice`() {
+        fun checkReadings(expected: Int, vararg displays: String, latency: Long = 0) {
+            val h = gadgetHarness("10")
+            val readings = displays.iterator()
+            h.readGadget = {
+                when {
+                    h.requests > 0 -> GadgetEvidence(equipped = true, ocr = "5")
+                    readings.hasNext() -> GadgetEvidence(equipped = true, ocr = readings.next()).also {
+                        if (!readings.hasNext()) h.advance(latency)
+                    }
+                    else -> ready
+                }
+            }
+            assertTrue(h.executor.execute(h.route).isSuccess)
+            assertEquals(displays.toList().toString(), expected, h.requests)
+        }
+        checkReadings(0, "1.00", "0.80", latency = 100)
+        checkReadings(1, "1.00", "0,90", latency = 200)
+        checkReadings(1, "2", "0.8")
+        checkReadings(0, "1.0", "0.80")
+        checkReadings(0, "1.0", "0.9", latency = 501)
+        checkReadings(1, "2", "1", "0.2", "0.1")
+        checkReadings(0, "2", "1", "0.2", "0.1", "0.2", "0.1")
+    }
+
+    @Test fun `gadget handles dialogue and anomalies during cooldown without restarting budget`() {
+        for (case in listOf("expired", "expiredLost", "dialogue", "close", "release", "air")) {
+            val h = Harness(List(250) { FrameState(atTarget = true) }, gadget = true, params = "20")
+            var start = 0L
+            var reads = 0
+            val close = FrameState(mainUi = false, close = 4 to 5)
+            val dialogue = FrameState(mainUi = false, dialogue = true)
+            h.readGadget = {
+                when (++reads) {
+                    1 -> {
+                        start = h.nowMs()
+                        GadgetEvidence(equipped = true, ocr = "15.0")
+                    }
+                    2 -> GadgetEvidence(equipped = true, ocr = "14.9")
+                    3 -> ready
+                    else -> GadgetEvidence(equipped = true, ocr = "5")
+                }
+            }
+            h.onSleep = {
+                if (reads == 2 && h.nowMs() - start >= 10000) {
+                    if ("revoke" !in h.events) {
+                        h.nextFrame = if (case == "close") close else dialogue
+                        if (case == "release") h.touch.revokeResult = false
+                    } else if (case == "expiredLost") h.nextFrame = FrameState(lost = true)
+                    else if (case == "close" && "tap:4:5" !in h.events) h.nextFrame = close
+                }
+            }
+            h.touch.onRevoke = {
+                if ("reopen" !in h.events) assertTrue(h.nowMs() - start in 10000L..10100L)
+                if (case.startsWith("expired")) h.advance(10000)
+                if (case == "close") h.nextFrame = close
+            }
+            h.onLocate = {
+                if ("revoke" in h.events && case == "air") h.nextFrame = FrameState(motion = MotionStatus.Fly)
+            }
+            if (case == "release") {
+                assertThrows(TouchReleaseException::class.java) { h.executor.execute(h.route) }
+                assertEquals(0, h.requests)
+                assertFalse("reopen" in h.events)
+                continue
+            }
+            val result = h.executor.execute(h.route)
+            assertEquals(case, case == "expiredLost", result.abortBatch)
+            assertEquals(case, case != "expiredLost", result.isSuccess)
+            assertTrue(case, "revoke" in h.events)
+            assertEquals(case, if (case in listOf("dialogue", "close")) 1 else 0, h.requests)
+            if (case == "close") assertTrue("tap:4:5" in h.events)
+            if (case.startsWith("expired")) assertEquals(2, reads)
+            assertTrue(case, h.events.indexOfLast { it.startsWith("locate:") } > h.events.indexOf("reopen"))
+        }
+    }
+
+    @Test fun `gadget revokes on stop disconnect or lost permit during wait and before dispatch`() {
+        for (case in listOf("stop", "disconnect", "permit", "capture", "ready")) {
+            val h = gadgetHarness("3")
+            var reads = 0
+            h.readGadget = {
+                when (++reads) {
+                    1 -> GadgetEvidence(equipped = true, ocr = "1.0")
+                    2 -> GadgetEvidence(equipped = true, ocr = "0.9")
+                    else -> ready.also { if (case == "ready") h.touch.permitActive = false }
+                }
+            }
+            h.onSleep = {
+                if (reads == 2) when (case) {
+                    "stop" -> h.runtime.cancel()
+                    "disconnect" -> h.stopReason = "断链"
+                    "permit" -> h.touch.permitActive = false
+                    "capture" -> h.capturing = false
+                }
+            }
+            if (case == "stop" || case == "disconnect") {
+                assertThrows(CancellationException::class.java) { h.executor.execute(h.route) }
+            } else assertTrue(case, h.executor.execute(h.route).abortBatch)
+            assertEquals(case, if (case == "ready") 3 else 2, reads)
+            assertEquals(case, 0, h.requests)
+            assertTrue(case, "revoke" in h.events)
+            assertTrue(case, h.events.drop(h.events.indexOf("revoke") + 1).all { it == "releaseAllAndWait" })
+        }
+    }
+
+    @Test fun `gadget rejects non decimal budgets and charges OCR to fractional deadline`() {
+        for (param in listOf("1f", "0x1p2", "-1", "1e309", "NaN", "not_wait_more", "0.125", "0.126")) {
+            val h = gadgetHarness(param)
+            h.readGadget = {
+                if (h.requests == 0) ready.also { h.advance(125) }
+                else GadgetEvidence(equipped = true, ocr = "1")
+            }
+            assertTrue(h.executor.execute(h.route).isSuccess)
+            assertEquals(param, if (param == "0.126") 1 else 0, h.requests)
+            if (!param.startsWith("0.")) assertTrue(param, h.logs.any { "参数无效" in it })
+        }
+    }
+
+    @Test fun `gadget samples integer cooldown a full tick apart and requires a decrease`() {
+        for (stuck in listOf(false, true)) {
+            val h = Harness(List(120) { FrameState(atTarget = true) }, gadget = true, params = "10")
+            var start = 0L
+            h.readGadget = {
+                if (start == 0L) start = h.nowMs()
+                val elapsed = h.nowMs() - start
+                when {
+                    h.requests > 0 -> GadgetEvidence(equipped = true, ocr = "10")
+                    elapsed < 1000 || stuck -> GadgetEvidence(equipped = true, ocr = "8")
+                    elapsed < 8000 -> GadgetEvidence(equipped = true, ocr = "7")
+                    else -> ready
+                }
+            }
+            assertTrue(h.executor.execute(h.route).isSuccess)
+            assertEquals(if (stuck) 0 else 1, h.requests)
+            if (!stuck) assertEquals(start + 8100, h.executor.lastGadgetAtMs)
+        }
+    }
+
     @Test fun `gadget zero needs fresh ready and cooldown never permits a retry`() {
         val zero = ready.copy(available = false, ocr = "0,0")
         val cooling = zero.copy(ocr = "0.1")
