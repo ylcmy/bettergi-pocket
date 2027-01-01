@@ -35,7 +35,7 @@ class PathingParty(
     private val lastSkill = HashMap<String, Long>()
     // 切人失败的角色可能已经死亡；本条路线内不再尝试，重新识别队伍也不清除。
     private val failedSwitchAvatars = HashSet<String>()
-    internal var nextWorldFrame: (Long) -> GuardedFrame = RouteYieldGuard(runtime, input, vision, log, nowMs)::nextGuardedFrame
+    internal var nextWorldFrame: (Long, Boolean) -> GuardedFrame? = RouteYieldGuard(runtime, input, vision, log, nowMs)::nextGuardedFrame
     private var yielded = false
 
     fun invalidate() { team = emptyList() }
@@ -64,14 +64,13 @@ class PathingParty(
         }
     }
 
-    fun walk() {
-        if (vision.motionAvailable) switchWalker(moving = true)
-    }
+    fun walk(): Boolean = vision.motionAvailable && switchWalker(moving = true)
 
-    private fun switchWalker(moving: Boolean) {
+    private fun switchWalker(moving: Boolean): Boolean {
         while (true) {
-            val avatar = mainAvatar() ?: return
-            if (switchTo(avatar.name, moving) || avatar.name !in failedSwitchAvatars) return
+            val avatar = mainAvatar() ?: return true
+            if (switchTo(avatar.name, moving)) return true
+            if (avatar.name !in failedSwitchAvatars) return false
         }
     }
 
@@ -200,9 +199,17 @@ class PathingParty(
         val deadline = nowMs() + 3_000
         var first = true
         while (true) {
-            val remaining = deadline - nowMs()
+            val started = nowMs()
+            val remaining = deadline - started
             if (remaining <= 0) break
-            val guarded = nextWorldFrame(minOf(LocationReport.FRESH_FRAME_TIMEOUT_MS, remaining))
+            val guarded = nextWorldFrame(
+                minOf(LocationReport.FRESH_FRAME_TIMEOUT_MS, remaining),
+                !moving && vision.motionAvailable,
+            )
+            if (guarded == null) {
+                if (nowMs() == started) runtime.delay(minOf(50, remaining))
+                continue
+            }
             val frame = guarded.frame
             var keep = false
             try {

@@ -53,8 +53,19 @@ internal class RouteYieldGuard(
         return RouteObservation(RouteScene.World)
     }
 
-    fun nextGuardedFrame(timeoutMs: Long = LocationReport.FRESH_FRAME_TIMEOUT_MS): GuardedFrame {
-        var current = revokeOnFailure { nextFrame("路线执行时", timeoutMs) }
+    fun nextGuardedFrame(): GuardedFrame = checkNotNull(nextGuardedFrame(LocationReport.FRESH_FRAME_TIMEOUT_MS, false))
+
+    fun nextGuardedFrame(timeoutMs: Long, allowTimeout: Boolean): GuardedFrame? {
+        var current = revokeOnFailure {
+            val frame = runtime.nextFrameInSession(timeoutMs, rejectStale = true)
+            if (frame == null) {
+                runtime.checkActive()
+                if (!allowTimeout || !runtime.isCapturing()) {
+                    throw RouteAbortException("路线执行时取帧失败，地图追踪已终止。")
+                }
+            }
+            frame
+        } ?: return null
         var yielded = false
         var closeAttempts = 0
         var lastClose: AnomalyCloseTarget? = null
@@ -210,7 +221,7 @@ internal class RouteYieldGuard(
         return revokeOnFailure(action)
     }
 
-    private inline fun revokeOnFailure(action: () -> CapturedBgrFrame): CapturedBgrFrame =
+    private inline fun <T> revokeOnFailure(action: () -> T): T =
         try {
             action()
         } catch (error: Throwable) {

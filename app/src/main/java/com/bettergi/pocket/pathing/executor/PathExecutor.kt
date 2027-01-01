@@ -72,8 +72,8 @@ class PathExecutor(
     private var routeActions: Set<PathAction> = emptySet()
 
     init {
-        party?.nextWorldFrame = { timeout ->
-            checkWaypointWorld(checkNotNull(activeWaypoint), timeout)
+        party?.nextWorldFrame = { timeout, allowTimeout ->
+            routeGuard.nextGuardedFrame(timeout, allowTimeout)?.let { checkWaypointWorld(checkNotNull(activeWaypoint), it) }
         }
     }
 
@@ -324,6 +324,7 @@ class PathExecutor(
         }
 
         fun resetAfterYield() {
+            walkPrepared = false
             unknownSince = null
             groundConfirmation.invalidate()
             previousPosition = null
@@ -366,17 +367,14 @@ class PathExecutor(
                     history.clear()
                     releaseSprint()
                 }
-                if (!walkPrepared && confirmedGround) {
-                    var yielded = false
-                    if (waypoint.moveMode !in listOf(MoveMode.Fly, MoveMode.Climb, MoveMode.Swim)) {
-                        party?.walk()
-                        yielded = party?.consumeYielded() == true
-                    }
-                    walkPrepared = true
-                    if (yielded) {
+                if (!walkPrepared && confirmedGround && party != null &&
+                    waypoint.moveMode !in listOf(MoveMode.Fly, MoveMode.Climb, MoveMode.Swim)) {
+                    walkPrepared = party.walk()
+                    if (party.consumeYielded()) {
                         resetAfterYield()
                         continue
                     }
+                    if (!walkPrepared) groundConfirmation.invalidate()
                 }
                 // 与 BGI 相同：同一帧既定位又算视角，小地图只裁一次
                 val sample = guarded.groundFix?.let { PositionSample(it, 0) }
@@ -796,9 +794,8 @@ class PathExecutor(
 
     private fun checkWaypointWorld(
         waypoint: WaypointForTrack,
-        timeoutMs: Long = LocationReport.FRESH_FRAME_TIMEOUT_MS,
+        guarded: GuardedFrame = routeGuard.nextGuardedFrame(),
     ): GuardedFrame {
-        val guarded = routeGuard.nextGuardedFrame(timeoutMs)
         if (!guarded.yielded) return guarded
         try {
             val miniMap = locator.extract(guarded.frame.bgr)

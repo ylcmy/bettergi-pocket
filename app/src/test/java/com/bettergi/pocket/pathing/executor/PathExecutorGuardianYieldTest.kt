@@ -39,7 +39,6 @@ import org.opencv.core.Mat
 class PathExecutorGuardianYieldTest {
     @Test
     fun `yield inside guardian renewal returns to walk loop on a fresh frame`() {
-        val events = ArrayList<String>()
         val states = buildList {
             repeat(7) { add(FrameState()) } // 准备与路径点复核
             repeat(4) { add(FrameState()) } // 两帧行走、两帧确认行走位
@@ -47,9 +46,40 @@ class PathExecutorGuardianYieldTest {
             add(FrameState(dialogue = true, mainUi = false)) // 切人前让行
             repeat(11) { add(FrameState()) }
             add(FrameState()) // 让行后重定位
-            repeat(16) { add(FrameState()) } // 重新确认、续盾并切回
+            repeat(20) { add(FrameState()) } // 重新确认行走位、续盾并切回
             repeat(11) { add(FrameState(atTarget = true)) }
         }
+        val events = executeWalk(states, "钟离", listOf("芭芭拉"))
+        val revoke = events.indexOf("revoke")
+        val relocated = events.indexOf("locate:28")
+        val freshLocate = events.indexOf("locate:29")
+        assertTrue(events.toString(), revoke >= 0 && relocated > revoke && freshLocate > relocated)
+        assertEquals(listOf("revoke", "reopen", "locate:28"),
+            events.subList(revoke, freshLocate).filterNot { it == "releaseAllAndWait" })
+        assertTrue(events.indexOf("switch:芭芭拉") > freshLocate)
+        assertTrue(events.contains("tap:75:75"))
+    }
+
+    @Test
+    fun `walker skipped during swim or dialogue is retried on confirmed ground`() {
+        for (interruption in listOf(FrameState(motion = MotionStatus.Swim), FrameState(dialogue = true, mainUi = false))) {
+            val states = buildList {
+                repeat(11) { add(FrameState()) }
+                add(interruption) // 切人前复核
+                if (interruption.dialogue) repeat(12) { add(FrameState()) }
+                repeat(14) { add(FrameState()) }
+                repeat(11) { add(FrameState(atTarget = true)) }
+            }
+            val events = executeWalk(states, "丽莎", emptyList())
+            assertEquals(events.toString(), listOf("switch:钟离", "switch:丽莎"), events.filter { it.startsWith("switch:") })
+            if (interruption.dialogue) {
+                assertTrue(events.indexOf("locate:24") in 0 until events.indexOf("switch:丽莎"))
+            }
+        }
+    }
+
+    private fun executeWalk(states: List<FrameState>, walker: String, guardians: List<String>): List<String> {
+        val events = ArrayList<String>()
         val frames = ScriptedFrames(states)
         val vision = ScriptVision(frames)
         val touch = PartyTouchClient(events)
@@ -64,6 +94,7 @@ class PathExecutorGuardianYieldTest {
             miniMap = null,
             joystick = JoystickLayout(50, 50, 10),
             buttons = mapOf(
+                GameButton.Sprint to ControlPoint(80, 80),
                 GameButton.Skill to ControlPoint(75, 75),
                 GameButton.Attack to ControlPoint(70, 70),
             ),
@@ -71,8 +102,8 @@ class PathExecutorGuardianYieldTest {
         )
         val input = GameInput(layout, 100, 100, touch)
         val settings = PathingSettings(
-            mainAvatars = listOf("钟离"),
-            guardianShortAvatars = listOf("芭芭拉"),
+            mainAvatars = listOf(walker),
+            guardianShortAvatars = guardians,
             guardianLongAvatars = emptyList(),
         )
         val party = PathingParty(
@@ -121,20 +152,14 @@ class PathExecutorGuardianYieldTest {
         val result = executor.execute(route)
 
         assertTrue(result.errorMessage, result.isSuccess)
-        val revoke = events.indexOf("revoke")
-        val relocated = events.indexOf("locate:28")
-        val freshLocate = events.indexOf("locate:29")
-        assertTrue(events.toString(), revoke >= 0 && relocated > revoke && freshLocate > relocated)
-        assertEquals(listOf("revoke", "reopen", "locate:28"),
-            events.subList(revoke, freshLocate).filterNot { it == "releaseAllAndWait" })
-        assertTrue(events.indexOf("switch:芭芭拉") > freshLocate)
-        assertTrue(events.contains("tap:75:75"))
+        return events
     }
 
     private data class FrameState(
         val dialogue: Boolean = false,
         val mainUi: Boolean = true,
         val atTarget: Boolean = false,
+        val motion: MotionStatus = MotionStatus.Ground,
     )
 
     private class ScriptedFrames(private val states: List<FrameState>) : PathingFrameSource {
@@ -157,7 +182,7 @@ class PathExecutorGuardianYieldTest {
 
     private class ScriptVision(private val frames: ScriptedFrames) : PathingVision {
         override val motionAvailable = true
-        override fun motionStatus(frame: Mat) = MotionStatus.Ground
+        override fun motionStatus(frame: Mat) = frames.state(frame).motion
         override fun isInMainUi(frame: Mat): Boolean = frames.state(frame).mainUi
         override fun isInBigMap(frame: Mat): Boolean = false
         override fun inDialogue(frame: Mat): Boolean = frames.state(frame).dialogue
