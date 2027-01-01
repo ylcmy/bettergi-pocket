@@ -72,14 +72,8 @@ class PathExecutor(
     private var routeActions: Set<PathAction> = emptySet()
 
     init {
-        party?.setBeforeInput {
-            val waypoint = activeWaypoint ?: return@setBeforeInput false
-            val guarded = checkWaypointWorld(waypoint)
-            try {
-                guarded.yielded
-            } finally {
-                guarded.frame.bgr.release()
-            }
+        party?.nextWorldFrame = { timeout ->
+            checkWaypointWorld(checkNotNull(activeWaypoint), timeout)
         }
     }
 
@@ -372,7 +366,7 @@ class PathExecutor(
                     history.clear()
                     releaseSprint()
                 }
-                if (!walkPrepared) {
+                if (!walkPrepared && confirmedGround) {
                     var yielded = false
                     if (waypoint.moveMode !in listOf(MoveMode.Fly, MoveMode.Climb, MoveMode.Swim)) {
                         party?.walk()
@@ -495,7 +489,8 @@ class PathExecutor(
                         }
                     }
                 }
-                if (distance > 10 && waypoint.moveMode == MoveMode.Walk) {
+                if (confirmedGround && distance > 10 && waypoint.moveMode == MoveMode.Walk &&
+                    runtime.isLatestFrame(screen)) {
                     val guardian = party?.renewGuardianOutcome()
                     if (guardian?.yielded == true) {
                         resetAfterYield()
@@ -801,8 +796,11 @@ class PathExecutor(
         }
     }
 
-    private fun checkWaypointWorld(waypoint: WaypointForTrack): GuardedFrame {
-        val guarded = routeGuard.nextGuardedFrame()
+    private fun checkWaypointWorld(
+        waypoint: WaypointForTrack,
+        timeoutMs: Long = LocationReport.FRESH_FRAME_TIMEOUT_MS,
+    ): GuardedFrame {
+        val guarded = routeGuard.nextGuardedFrame(timeoutMs)
         if (!guarded.yielded) return guarded
         try {
             val miniMap = locator.extract(guarded.frame.bgr)
