@@ -86,6 +86,46 @@ class PathingPartyTest {
         assertEquals(listOf("switch", "skill:丽莎", "switch"), game.events)
     }
 
+    @Test fun `ground wait aborts on cancellation capture loss or repeated frame before switching`() {
+        for (failure in listOf("cancel", "disconnect", "duplicate")) {
+            val game = FakeGame()
+            val party = game.party(PathingSettings())
+            game.noFrameUntil = game.time + 500
+            game.skipFirstTimeout = true
+            game.onTimeout = {
+                when (failure) {
+                    "cancel" -> game.runtime.cancel()
+                    "disconnect" -> game.capturing = false
+                    "duplicate" -> game.repeatFrame = true
+                }
+            }
+            assertThrows(CancellationException::class.java) { party.prepare(emptySet()) }
+            assertEquals(1_500L, game.time)
+            assertTrue(game.events.isEmpty())
+        }
+    }
+
+    @Test fun `preparation and collection tolerate missing frames within the same three second budget`() {
+        val game = FakeGame()
+        val party = game.party(PathingSettings())
+        val actions = setOf(PathAction.HydroCollect)
+        game.noFrameUntil = game.time + 3_000
+        assertThrows(RetryException::class.java) { party.prepare(actions) }
+        assertEquals(4_000L, game.time)
+        assertTrue(game.events.isEmpty())
+
+        game.noFrameUntil = game.time + 1_000
+        party.prepare(actions)
+        val start = game.time
+        game.noFrameUntil = start + 3_000
+        assertThrows(RetryException::class.java) { party.collect(PathAction.HydroCollect) }
+        assertEquals(start + 3_000, game.time)
+        assertEquals(listOf("switch"), game.events)
+        game.noFrameUntil = game.time + 1_000
+        party.collect(PathAction.HydroCollect)
+        assertTrue(game.events.contains("attack:芭芭拉"))
+    }
+
     @Test fun `necessary switches wait at most three seconds but prepared team does not wait`() {
         val game = FakeGame().apply { motion = MotionStatus.Unknown }
         val party = game.party(PathingSettings())
@@ -320,10 +360,22 @@ class PathingPartyTest {
             override fun motionStatus(frame: Mat) = motion.also { time += motionCostMs }
             override fun isInMainUi(frame: Mat) = true.also { if (recordGuard) events += "guard" }
         }
+        var capturing = true
+        var skipFirstTimeout = false
+        var repeatFrame = false
+        var onTimeout = {}
+        var noFrameUntil = 0L
         private val source = object : PathingFrameSource {
-            override fun isCapturing() = true
-            override fun acquireNewer(afterSequence: Long, timeoutMs: Long) =
-                CapturedBgrFrame(1, 1, Mat(1, 1, CvType.CV_8UC3), afterSequence + 1, sessionId = 42)
+            override fun isCapturing() = capturing
+            override fun acquireNewer(afterSequence: Long, timeoutMs: Long): CapturedBgrFrame? {
+                if (time < noFrameUntil && !(skipFirstTimeout && afterSequence == 0L)) {
+                    time += timeoutMs
+                    onTimeout()
+                    return null
+                }
+                val sequence = if (repeatFrame) afterSequence else afterSequence + 1
+                return CapturedBgrFrame(1, 1, Mat(1, 1, CvType.CV_8UC3), sequence, sessionId = 42)
+            }
         }
         val runtime = PathingRuntime(source, sleep = { time += it }, nanoTime = { time * 1_000_000 })
         fun party(settings: PathingSettings): PathingParty {

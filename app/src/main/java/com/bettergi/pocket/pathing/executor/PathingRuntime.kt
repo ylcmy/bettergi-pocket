@@ -84,8 +84,8 @@ class PathingRuntime(
     internal fun isLatestFrame(frame: CapturedBgrFrame): Boolean =
         frame.sessionId == lastSessionId && frame.sequence == lastSequence
 
-    /** 要求与上次取帧处于同一采集会话；会话切换直接终止路线，序号未前进或超时返回 null。 */
-    internal fun nextFrameInSession(timeoutMs: Long): CapturedBgrFrame? {
+    /** 会话切换直接终止路线。超时返回 null，序号未前进时默认返回 null，开启 rejectStale 则终止路线。 */
+    internal fun nextFrameInSession(timeoutMs: Long, rejectStale: Boolean = false): CapturedBgrFrame? {
         val session = lastSessionId
         val sequence = lastSequence
         val frame = nextFrame(timeoutMs) ?: return null
@@ -95,6 +95,7 @@ class PathingRuntime(
         }
         if (frame.sequence <= sequence) {
             frame.bgr.release()
+            if (rejectStale) throw RouteAbortException("画面序号未前进，地图追踪已终止。")
             return null
         }
         return frame
