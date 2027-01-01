@@ -962,6 +962,21 @@ class PathExecutorRouteYieldTest {
     }
 
     @Test
+    fun `lost position after popup during recovery aborts before returning to movement`() {
+        val h = Harness(
+            List(11) { FrameState(atTarget = it == 0) } +
+                List(3) { FrameState(mainUi = false, close = 7 to 8) } +
+                FrameState(lost = true) + List(15) { FrameState(atTarget = true) },
+        )
+        h.onLocate = { h.advance(1100) }
+        val result = h.executor.execute(h.route.copy(waypoints = h.route.waypoints + h.route.waypoints))
+        assertTrue("tap:7:8" in h.events)
+        assertTrue(result.abortBatch)
+        assertTrue("locate:15" in h.events)
+        assertFalse("locate:16" in h.events)
+    }
+
+    @Test
     fun `recovery discards a superseded fix only when motion is available`() {
         for (available in listOf(true, false)) {
             // 首次回退定位期间插入额外帧。未接入时仍应先全释放并开始回退。

@@ -315,6 +315,8 @@ class PathExecutor(
                 groundConfirmation.invalidate()
             }
             if (vision.motionAvailable && !groundConfirmation.observe(guarded.frame, vision)) {
+                // 让行后即使暂停回退，也必须先验证恢复帧的定位。
+                if (guarded.yielded) positionAndTime(guarded, miniMap, waypoint)
                 recoveryInterrupted = true
                 return null
             }
