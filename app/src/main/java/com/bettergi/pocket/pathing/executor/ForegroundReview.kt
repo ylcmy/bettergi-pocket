@@ -131,6 +131,8 @@ class ForegroundReview(
         abort()
     }
 
+    internal fun isForeground() = matches(foreground())
+
     private fun matches(state: ForegroundState) = state.connectionId == connection &&
         state.status == ForegroundStatus.FOREGROUND && state.packageName == client
 

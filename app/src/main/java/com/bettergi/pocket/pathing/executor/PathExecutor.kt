@@ -70,6 +70,7 @@ class PathExecutor(
     private var lastTakeoffMs: Long? = null
     var lastGadgetAtMs: Long? = null
         private set
+    private val gadgetSkipReasons = mutableSetOf<String>()
     private var lastPickupAtMs = 0L
     private var pickupWarned = false
     private var routeActions: Set<PathAction> = emptySet()
@@ -95,6 +96,7 @@ class PathExecutor(
             return PathingResult(false, "路线没有路径点，未执行。")
         }
         PathingRoutes.rejectionReason(route)?.let { return PathingResult(false, it) }
+        gadgetSkipReasons.clear()
         routeActions = route.waypoints.mapNotNull { it.action }.toSet()
         if (routeActions.any { PathingParty.elementFor(it) != null } && party == null) {
             return PathingResult(false, "元素采集需要启用队伍识别")
@@ -561,6 +563,10 @@ class PathExecutor(
                         }
                     }
                 }
+                if (!skipping && waypoint.action != PathAction.UseGadget && sample.reliable &&
+                    guarded.observation.scene == RouteScene.World && runtime.isLatestFrame(screen)) {
+                    timedGadget(screen, confirmedGround)
+                }
                 if (guarded.observation.scene == RouteScene.World &&
                     nowMs() - lastPickupAtMs > PathingSettings.PICKUP_INTERVAL_MS) {
                     pickupNow()
@@ -711,9 +717,9 @@ class PathExecutor(
 
     private fun checkGadgetPermit() {
         checkMovementActive()
-        if (!input.permitActive || !runtime.isCapturing()) {
+        if (!input.permitActive || !runtime.isCapturing() || runtime.review?.isForeground() == false) {
             input.revokeOrFail()
-            throw RouteAbortException("小道具输入许可或屏幕共享失效")
+            throw RouteAbortException("小道具前台、输入许可或屏幕共享失效")
         }
     }
 
@@ -729,7 +735,44 @@ class PathExecutor(
         val state = readGadget(waypoint, ground)
         if (state != GadgetState.Ready) return log("小道具状态 $state，跳过")
         checkGadgetPermit()
-        requests.add(activePoint)
+        val dispatched = dispatchGadget(requests) ?: return log("小道具未派发")
+        input.releaseAll()
+        checkGadgetPermit()
+        val confirmed = readGadget(waypoint, ground, dispatched) is GadgetState.Cooling
+        log(if (confirmed) "小道具生效已确认" else "小道具生效未确认")
+    }
+
+    private fun timedGadget(frame: CapturedBgrFrame, confirmedGround: Boolean) {
+        val interval = settings.useGadgetIntervalMs
+        if (!settings.useGadgetEnabled || interval <= 0) return
+        if (lastGadgetAtMs?.let { nowMs() - it < interval } == true) return
+
+        fun skip(reason: String) {
+            if (gadgetSkipReasons.add(reason)) log("定时小道具$reason，跳过")
+        }
+        fun fresh() = runtime.isLatestFrame(frame) && nowMs() - frame.arrivalElapsedMs in 0L..500L
+
+        if (!vision.motionAvailable || !vision.gadgetAvailable) return skip("未标定")
+        if (!confirmedGround) return skip("未确认地面")
+        checkGadgetPermit()
+        if (!fresh()) return skip("画面过期")
+        if (vision.isCookingPage(frame.bgr) || vision.calibratedCloseControl(frame.bgr) != null) {
+            checkGadgetPermit()
+            return skip("页面冲突")
+        }
+        val state = vision.gadgetEvidence(frame.bgr).state()
+        checkGadgetPermit()
+        if (!fresh()) return skip("画面过期")
+        when (state) {
+            GadgetState.Ready -> dispatchGadget() ?: skip("未派发")
+            is GadgetState.Cooling -> skip("冷却中")
+            GadgetState.Unequipped -> skip("未装备")
+            GadgetState.Unknown -> skip("状态未知")
+        }
+    }
+
+    private fun dispatchGadget(requests: MutableSet<Int>? = null): Long? {
+        if (requests != null && !requests.add(activePoint)) return null
         val receipt = try {
             input.tapGadget()
         } catch (error: Exception) {
@@ -738,9 +781,8 @@ class PathExecutor(
         }
         when (receipt) {
             DispatchReceipt.NOT_ACCEPTED -> {
-                log("小道具未派发")
                 checkGadgetPermit()
-                return
+                return null
             }
             DispatchReceipt.UNKNOWN -> {
                 input.revokeOrFail()
@@ -750,10 +792,8 @@ class PathExecutor(
         }
         val dispatched = nowMs()
         lastGadgetAtMs = dispatched
-        input.releaseAll()
         checkGadgetPermit()
-        val confirmed = readGadget(waypoint, ground, dispatched) is GadgetState.Cooling
-        log(if (confirmed) "小道具生效已确认" else "小道具生效未确认")
+        return dispatched
     }
 
     private fun readGadget(

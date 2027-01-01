@@ -1114,6 +1114,147 @@ class PathExecutorRouteYieldTest {
             h.events.filter { it.endsWith(":sprint") || it == "revoke" })
     }
 
+    @Test fun `gadget timer checks current ground without waiting or releasing movement`() {
+        val h = Harness(List(80) { FrameState(atTarget = it >= 6) }, timer = 250)
+        val reads = mutableListOf<Long>()
+        h.readGadget = {
+            reads += h.nowMs()
+            if (reads.size == 1) GadgetEvidence(equipped = true, ocr = "12") else ready
+        }
+        assertTrue(h.executor.execute(h.route).isSuccess)
+        assertEquals(listOf(10200L, 10300L, 10600L), reads)
+        assertEquals(2, h.requests)
+        assertEquals(10600L, h.executor.lastGadgetAtMs)
+        val tap = h.events.indexOf("tap:65:65")
+        assertFalse("releaseAllAndWait" in h.events.subList(tap, h.events.lastIndexOf("padHold")))
+    }
+
+    @Test fun `gadget point owns approach and only actual dispatch delays next moving timer`() {
+        for (accepted in listOf(false, true)) {
+            val h = Harness(List(80) { FrameState(atTarget = it == 4 || it >= 12) }, timer = 2000, gadget = true, params = "0")
+            val point = h.route.waypoints.single()
+            val walk = point.copy(action = null, actionCode = null)
+            val route = h.route.copy(waypoints = listOf(point, walk))
+            h.readGadget = {
+                if (accepted && h.requests == 1) h.advance(501)
+                ready
+            }
+            if (!accepted) h.touch.receipt = DispatchReceipt.NOT_ACCEPTED
+            h.touch.onTap = {
+                if (h.requests == 1) h.touch.receipt = DispatchReceipt.ACCEPTED
+            }
+            assertTrue(h.executor.execute(route).isSuccess)
+            assertEquals(4, h.events.takeWhile { it != "tap:65:65" }.count { it == "padHold" })
+            assertEquals(if (accepted) 1 else 2, h.requests)
+            assertEquals(if (accepted) 10500L else 10600L, h.executor.lastGadgetAtMs)
+        }
+    }
+
+    @Test fun `gadget timer rejects stale or conflicting ground and rechecks focus after recognition`() {
+        for (case in listOf("late", "cooking", "close", "focus", "stop", "capture", "permit")) {
+            val h = Harness(List(40) {
+                FrameState(atTarget = it >= 2, cooking = case == "cooking",
+                    close = if (case == "close") 4 to 5 else null)
+            }, timer = 100, review = case == "focus", eventOnly = true)
+            h.readGadget = {
+                when (case) {
+                    "late" -> h.advance(501)
+                    "focus" -> h.client = "other"
+                    "stop" -> h.runtime.cancel()
+                    "capture" -> h.capturing = false
+                    "permit" -> h.touch.permitActive = false
+                }
+                ready
+            }
+            when (case) {
+                "stop" -> assertThrows(CancellationException::class.java) { h.executor.execute(h.route) }
+                "focus", "capture", "permit" -> assertTrue(h.executor.execute(h.route).abortBatch)
+                else -> h.executor.execute(h.route)
+            }
+            assertEquals(case, 0, h.requests)
+        }
+    }
+
+    @Test fun `gadget replay suppresses timer and rejected point but preserves distinct points and executions`() {
+        val h = Harness(List(100) { FrameState(atTarget = it !in 4..5) }, gadget = true, params = "0", timer = 1)
+        val point = h.route.waypoints.single()
+        val walk = point.copy(action = null, actionCode = null)
+        val route = h.route.copy(waypoints = listOf(walk, point, point))
+        h.readGadget = { ready }
+        h.touch.receipt = DispatchReceipt.NOT_ACCEPTED
+        var retried = false
+        h.touch.onRelease = {
+            if (!retried && h.requests == 1) {
+                retried = true
+                throw RetryException("retry after rejected point")
+            }
+        }
+        assertTrue(h.executor.execute(route).isSuccess)
+        assertTrue(retried)
+        assertEquals(2, h.events.count { it == "padHold" })
+        assertEquals(2, h.requests)
+        assertTrue(h.executor.execute(route).isSuccess)
+        assertEquals(4, h.requests)
+    }
+
+    @Test fun `gadget timer lost receipt aborts batch before further movement even if cleanup fails`() {
+        for (released in listOf(true, false)) {
+            val h = Harness(List(40) { FrameState(atTarget = it >= 5) }, timer = 1)
+            h.readGadget = { ready }
+            h.touch.receipt = DispatchReceipt.UNKNOWN
+            h.touch.revokeResult = released
+            if (released) assertTrue(h.executor.execute(h.route).abortBatch)
+            else assertThrows(TouchReleaseException::class.java) { h.executor.execute(h.route) }
+            assertEquals(null, h.executor.lastGadgetAtMs)
+            assertEquals(1, h.requests)
+            assertTrue("revoke" in h.events)
+            assertTrue(h.events.dropWhile { it != "revoke" }.drop(1).all { it == "releaseAllAndWait" })
+        }
+    }
+
+    @Test fun `gadget timer reports unavailable evidence without probing or repeating every frame`() {
+        for (case in listOf("未标定", "地面", "未知", "未装备")) {
+            val motion = if (case == "地面") MotionStatus.Swim else MotionStatus.Ground
+            val h = Harness(List(40) { FrameState(atTarget = it >= 5, motion = motion) }, timer = 100)
+            if (case != "未标定") h.readGadget = {
+                assertEquals(MotionStatus.Ground, motion)
+                GadgetEvidence(emptySlot = case == "未装备")
+            }
+            assertTrue(h.executor.execute(h.route).isSuccess)
+            assertEquals(0, h.requests)
+            assertEquals(h.logs.toString(), 1, h.logs.count { "小道具" in it && case in it })
+        }
+    }
+
+    @Test fun `gadget stop or lost permit at pickup deadline prevents same frame pickup`() {
+        for (case in listOf("stop", "permit", "receipt")) {
+            val h = Harness(List(40) { FrameState(atTarget = it >= 5) }, timer = 100)
+            h.readGadget = {
+                if (h.nowMs() < 10400L) GadgetEvidence() else {
+                    if (case == "stop") h.runtime.cancel()
+                    if (case == "permit") h.touch.permitActive = false
+                    ready
+                }
+            }
+            h.touch.onTap = { if (h.requests > 0) h.touch.permitActive = false }
+            if (case == "stop") assertThrows(CancellationException::class.java) { h.executor.execute(h.route) }
+            else assertTrue(h.executor.execute(h.route).abortBatch)
+            assertEquals(if (case == "receipt") 1 else 0, h.requests)
+            assertEquals(h.events.toString(), 1, h.events.count { it == "tap:90:90" })
+            assertTrue("revoke" in h.events)
+        }
+    }
+
+    @Test fun `gadget rejected timer remains due without logging every frame`() {
+        val h = Harness(List(40) { FrameState(atTarget = it >= 5) }, timer = 2000)
+        h.readGadget = { ready }
+        h.touch.receipt = DispatchReceipt.NOT_ACCEPTED
+        assertTrue(h.executor.execute(h.route).isSuccess)
+        assertEquals(4, h.requests)
+        assertEquals(null, h.executor.lastGadgetAtMs)
+        assertEquals(1, h.logs.count { "未派发" in it })
+    }
+
     @Test fun `gadget uncalibrated never probes even with timer enabled`() {
         val h = Harness(List(80) { FrameState(atTarget = it >= 5) }, gadget = true, params = "not_wait", timer = 1)
         val result = h.executor.execute(h.route)
