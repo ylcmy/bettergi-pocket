@@ -1,6 +1,7 @@
 package com.bettergi.pocket.pathing.executor
 
 import com.bettergi.pocket.capture.CapturedBgrFrame
+import com.bettergi.pocket.pathing.model.RouteAbortException
 import java.util.concurrent.CancellationException
 import kotlin.math.min
 
@@ -28,6 +29,8 @@ class PathingRuntime(
 
     private var lastSequence = 0L
     private var lastSessionId: Long? = null
+    // 同批次的各条路线各建执行器，但共用小道具间隔。
+    internal var lastGadgetAtMs: Long? = null
     private var stopCheckedAtNs = 0L
     private var stopCheckedOnce = false
 
@@ -78,6 +81,32 @@ class PathingRuntime(
             lastSequence = frame.sequence
         }
         return frame
+    }
+
+    internal fun isLatestFrame(frame: CapturedBgrFrame): Boolean =
+        frame.sessionId == lastSessionId && frame.sequence == lastSequence
+
+    /** 会话切换直接终止路线。超时返回 null，序号未前进时默认返回 null，开启 rejectStale 则终止路线。 */
+    internal fun nextFrameInSession(timeoutMs: Long, rejectStale: Boolean = false): CapturedBgrFrame? {
+        val session = lastSessionId
+        val sequence = lastSequence
+        val frame = nextFrame(timeoutMs) ?: return null
+        if (session != null && frame.sessionId != session) {
+            frame.bgr.release()
+            throw RouteAbortException("屏幕共享会话已变更，地图追踪已终止。")
+        }
+        if (frame.sequence <= sequence) {
+            frame.bgr.release()
+            if (rejectStale) throw RouteAbortException("画面序号未前进，地图追踪已终止。")
+            return null
+        }
+        return frame
+    }
+
+    /** 耗时识别后、提交操作前立即复核，不等周期轮询。 */
+    fun checkActive() {
+        stopCheckedOnce = false
+        checkCancelled()
     }
 
     private fun checkCancelled() {

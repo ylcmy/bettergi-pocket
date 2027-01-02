@@ -33,6 +33,13 @@ enum class DispatchReceipt {
     UNKNOWN,
 }
 
+/** 单次小道具请求，截止（含）与派发时间均使用 elapsedRealtime 毫秒。 */
+class GadgetTap(val validThroughMs: Long) {
+    @Volatile
+    var dispatchedAtMs: Long? = null
+        internal set
+}
+
 data class DispatchAttempt(
     val receipt: DispatchReceipt,
     val reachedSystem: Boolean,
@@ -123,6 +130,27 @@ internal class InputPermitAuthority(
 
     @Synchronized
     fun allowsCleanup(connection: String): Boolean = connectionId == connection
+
+    fun dispatch(
+        permit: InputPermit,
+        gadget: GadgetTap?,
+        nowMs: () -> Long,
+        precondition: () -> Boolean,
+        budgetLift: Boolean = false,
+        action: () -> Boolean,
+    ): DispatchAttempt {
+        if (gadget == null) return dispatch(permit, precondition, action)
+        var at = 0L
+        return dispatch(permit, precondition = {
+            if (!precondition() || permit.task != InputTask.PATHING) return@dispatch false
+            at = nowMs()
+            at <= gadget.validThroughMs
+        }) {
+            action().also { accepted ->
+                if (accepted && !budgetLift) gadget.dispatchedAtMs = at
+            }
+        }
+    }
 
     @Synchronized
     fun dispatch(

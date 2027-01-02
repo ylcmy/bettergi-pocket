@@ -1,6 +1,7 @@
 package com.bettergi.pocket.pathing.input
 
 import com.bettergi.pocket.input.DispatchReceipt
+import com.bettergi.pocket.input.GadgetTap
 import com.bettergi.pocket.input.InputGesture
 import com.bettergi.pocket.input.InputSession
 import java.util.concurrent.TimeUnit
@@ -17,6 +18,11 @@ class AccessibilityTouchClient(
         dispatch(InputGesture.ButtonDown(id, x, y))
 
     override fun buttonUp(id: String): Boolean = dispatch(InputGesture.ButtonUp(id))
+
+    override val permitActive get() = session.isActive()
+
+    override fun tapReceipt(x: Int, y: Int, durationMs: Long, gadget: GadgetTap?) =
+        receipt(InputGesture.Tap(x, y, durationMs, gadget))
 
     override fun tap(x: Int, y: Int, durationMs: Long): Boolean =
         dispatch(InputGesture.Tap(x, y, durationMs))
@@ -42,15 +48,16 @@ class AccessibilityTouchClient(
 
     override fun reopenPermit(deadlineElapsedMs: Long?): Boolean = false
 
-    private fun dispatch(gesture: InputGesture): Boolean {
-        val receipt = try {
+    private fun dispatch(gesture: InputGesture): Boolean = receipt(gesture) == DispatchReceipt.ACCEPTED
+
+    private fun receipt(gesture: InputGesture): DispatchReceipt {
+        return try {
             session.dispatch(gesture).get(RESULT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         } catch (error: Exception) {
             session.dispatchUnknown()
             if (error is InterruptedException) Thread.currentThread().interrupt()
             DispatchReceipt.UNKNOWN
         }
-        return receipt == DispatchReceipt.ACCEPTED
     }
 
     private companion object {

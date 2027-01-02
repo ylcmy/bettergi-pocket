@@ -1,5 +1,7 @@
 package com.bettergi.pocket.pathing.input
 
+import com.bettergi.pocket.input.DispatchReceipt
+import com.bettergi.pocket.input.GadgetTap
 import com.bettergi.pocket.pathing.GameButton
 import com.bettergi.pocket.pathing.PathingLayout
 import com.bettergi.pocket.recognition.IntRect
@@ -69,6 +71,13 @@ class GameInput(
     fun tapButton(button: GameButton, durationMs: Long = TAP_MS): InputResult {
         val point = buttonPoint(button) ?: return InputResult.NotCalibrated(button.id)
         return if (client.tap(point.first, point.second, durationMs)) InputResult.Ok else InputResult.Failed
+    }
+
+    val permitActive get() = client.permitActive
+
+    fun tapGadget(gadget: GadgetTap): DispatchReceipt {
+        val point = buttonPoint(GameButton.Gadget) ?: return DispatchReceipt.NOT_ACCEPTED
+        return client.tapReceipt(point.first, point.second, TAP_MS, gadget)
     }
 
     fun holdButton(button: GameButton): InputResult {
@@ -173,6 +182,11 @@ class GameInput(
     fun revokeRouteActions(timeoutMs: Long = 3000L): Boolean {
         viewTouch = null
         return client.revokePermitAndRelease(timeoutMs)
+    }
+
+    /** 撤销路线输入许可并确认触点抬起；未确认时终止整个批次。 */
+    fun revokeOrFail() {
+        if (!revokeRouteActions()) throw TouchReleaseException()
     }
 
     fun reopenRouteActions(deadlineElapsedMs: Long? = null): Boolean = client.reopenPermit(deadlineElapsedMs)

@@ -87,6 +87,7 @@ internal class GestureComposer(
     private class AuthorizedRequest(
         val permit: InputPermit,
         val envelope: RealtimeActionEnvelope?,
+        val gadget: GadgetTap?,
         val operation: () -> Boolean,
         val canWait: Boolean,
     ) {
@@ -163,7 +164,8 @@ internal class GestureComposer(
         y: Int,
         durationMs: Long,
         envelope: RealtimeActionEnvelope? = null,
-    ): DispatchReceipt = submitAuthorized(permit, envelope) {
+        gadget: GadgetTap? = null,
+    ): DispatchReceipt = submitAuthorized(permit, envelope, gadget) {
         if (x < 0 || y < 0) return@submitAuthorized false
         if (hasCaptureHeldIntent() && !captureAllowsHold()) return@submitAuthorized rejectCaptureLiveness()
         val duration = durationMs.coerceAtLeast(1L)
@@ -416,11 +418,12 @@ internal class GestureComposer(
     private fun submitAuthorized(
         permit: InputPermit,
         envelope: RealtimeActionEnvelope? = null,
+        gadget: GadgetTap? = null,
         operation: () -> Boolean,
     ): DispatchReceipt {
         if (closed || !permits.validate(permit)) return DispatchReceipt.NOT_ACCEPTED
         if ((permit.task == InputTask.REALTIME) != (envelope != null)) return DispatchReceipt.NOT_ACCEPTED
-        val request = AuthorizedRequest(permit, envelope, operation, Looper.myLooper() != handler.looper)
+        val request = AuthorizedRequest(permit, envelope, gadget, operation, Looper.myLooper() != handler.looper)
         if (Looper.myLooper() == handler.looper) {
             if (dispatching || releasing) return DispatchReceipt.NOT_ACCEPTED
             return runAuthorizedOnMain(request).also { drainAuthorized() }
@@ -550,11 +553,15 @@ internal class GestureComposer(
             }
         }
         val request = checkNotNull(activeAuthorized)
-        val attempt = permits.dispatch(request.permit, precondition = {
-            !request.cancelled && !request.isCompleted() && !releasing &&
-                request.permit.batchId == ownedBatchId &&
-                (request.envelope == null || realtimeActionAllowed(request.envelope, request.permit))
-        }) { dispatchGesture(gesture, callback, handler) }
+        val attempt = permits.dispatch(
+            request.permit, request.gadget, SystemClock::elapsedRealtime,
+            budgetLift = intent == DispatchIntent.BUDGET_LIFT,
+            precondition = {
+                !request.cancelled && !request.isCompleted() && !releasing &&
+                    request.permit.batchId == ownedBatchId &&
+                    (request.envelope == null || realtimeActionAllowed(request.envelope, request.permit))
+            },
+        ) { dispatchGesture(gesture, callback, handler) }
         if (intent != DispatchIntent.BUDGET_LIFT || attempt.receipt != DispatchReceipt.ACCEPTED) {
             request.attempt = attempt
         }

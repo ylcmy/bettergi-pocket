@@ -1,5 +1,8 @@
 package com.bettergi.pocket.pathing.input
 
+import com.bettergi.pocket.input.DispatchReceipt
+import com.bettergi.pocket.input.GadgetTap
+
 /** 路线让行时切换许可批次；旧批次释放结果保持幂等。 */
 internal class RotatingTouchClient(
     private val reopen: (Long?) -> TouchClient?,
@@ -16,6 +19,9 @@ internal class RotatingTouchClient(
     override fun padRelease(): Boolean = current?.padRelease() ?: false
     override fun buttonDown(id: String, x: Int, y: Int): Boolean = current?.buttonDown(id, x, y) ?: false
     override fun buttonUp(id: String): Boolean = current?.buttonUp(id) ?: false
+    override val permitActive get() = current?.permitActive == true
+    override fun tapReceipt(x: Int, y: Int, durationMs: Long, gadget: GadgetTap?) =
+        current?.tapReceipt(x, y, durationMs, gadget) ?: DispatchReceipt.NOT_ACCEPTED
     override fun tap(x: Int, y: Int, durationMs: Long): Boolean = current?.tap(x, y, durationMs) ?: false
     override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean =
         current?.swipe(x1, y1, x2, y2, durationMs) ?: false

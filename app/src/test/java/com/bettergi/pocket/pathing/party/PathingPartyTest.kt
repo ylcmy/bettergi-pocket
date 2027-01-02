@@ -6,9 +6,13 @@ import com.bettergi.pocket.pathing.executor.PathingFrameSource
 import com.bettergi.pocket.pathing.executor.PathingRuntime
 import com.bettergi.pocket.pathing.input.GameInput
 import com.bettergi.pocket.pathing.input.TouchClient
+import com.bettergi.pocket.pathing.input.TouchReleaseException
 import com.bettergi.pocket.pathing.model.HandledException
 import com.bettergi.pocket.pathing.model.PathAction
+import com.bettergi.pocket.pathing.model.RetryException
 import com.bettergi.pocket.pathing.settings.PathingSettings
+import com.bettergi.pocket.pathing.vision.MotionStatus
+import com.bettergi.pocket.pathing.vision.PathingVision
 import com.bettergi.pocket.pathing.vision.UnavailablePathingVision
 import com.bettergi.pocket.recognition.IntRect
 import com.bettergi.pocket.recognition.IntSize
@@ -20,6 +24,138 @@ import org.opencv.core.Mat
 import java.util.concurrent.CancellationException
 
 class PathingPartyTest {
+    @Test fun `slow movement recheck skips the guardian without a segment retry`() {
+        val game = FakeGame()
+        val party = game.party(PathingSettings(guardianShortAvatars = listOf("丽莎")))
+        party.prepare(emptySet())
+        game.events.clear()
+        game.motionCostMs = 3_100
+        assertFalse(party.renewGuardian())
+        assertTrue(game.events.isEmpty())
+    }
+
+    @Test fun `unconfirmed skill release stops before switching back`() {
+        val game = FakeGame()
+        val party = game.party(PathingSettings(mainAvatars = listOf("迪希雅"),
+            guardianShortAvatars = emptyList(), guardianLongAvatars = listOf("钟离")))
+        party.prepare(emptySet())
+        game.events.clear()
+        game.releaseSkill = false
+        assertThrows(TouchReleaseException::class.java) { party.renewGuardian() }
+        assertEquals(listOf("down:skill:钟离", "up:skill"), game.events)
+    }
+
+    @Test fun `third failed switch without ground does not blacklist the guardian`() {
+        for (lost in listOf(MotionStatus.Unknown, MotionStatus.Swim)) {
+            val game = FakeGame()
+            val party = game.party(PathingSettings(guardianShortAvatars = listOf("丽莎")))
+            party.prepare(emptySet())
+            game.events.clear()
+            game.switchingEnabled = false
+            game.afterSwitch = { if (game.events.size == 3) game.motion = lost }
+            assertFalse(party.renewGuardian())
+            assertEquals(3, game.events.size)
+            game.motion = MotionStatus.Ground
+            game.switchingEnabled = true
+            assertTrue(party.renewGuardian())
+            assertTrue("skill:丽莎" in game.events)
+        }
+    }
+
+    @Test fun `movement skips unknown and swimming after a guardian switch until ground returns`() {
+        val game = FakeGame()
+        val party = game.party(PathingSettings(mainAvatars = listOf("迪希雅"), guardianShortAvatars = listOf("丽莎")))
+        party.prepare(emptySet())
+        game.events.clear()
+        game.motion = MotionStatus.Unknown
+        val start = game.time
+        val releases = game.releases
+        party.walk()
+        assertFalse(party.renewGuardian())
+        assertEquals(start, game.time)
+        assertEquals(releases, game.releases)
+        assertTrue(game.events.isEmpty())
+        game.motion = MotionStatus.Ground
+        game.afterSwitch = { game.motion = MotionStatus.Swim }
+        assertFalse(party.renewGuardian())
+        assertEquals("丽莎", game.active)
+        assertEquals(listOf("switch"), game.events)
+        game.motion = MotionStatus.Ground
+        game.afterSwitch = {}
+        assertTrue(party.renewGuardian())
+        assertEquals(listOf("switch", "skill:丽莎", "switch"), game.events)
+    }
+
+    @Test fun `ground wait aborts on cancellation capture loss or repeated frame before switching`() {
+        for (failure in listOf("cancel", "disconnect", "duplicate")) {
+            val game = FakeGame()
+            val party = game.party(PathingSettings())
+            game.noFrameUntil = game.time + 500
+            game.skipFirstTimeout = true
+            game.onTimeout = {
+                when (failure) {
+                    "cancel" -> game.runtime.cancel()
+                    "disconnect" -> game.capturing = false
+                    "duplicate" -> game.repeatFrame = true
+                }
+            }
+            assertThrows(CancellationException::class.java) { party.prepare(emptySet()) }
+            assertEquals(1_500L, game.time)
+            assertTrue(game.events.isEmpty())
+        }
+    }
+
+    @Test fun `preparation and collection tolerate missing frames within the same three second budget`() {
+        val game = FakeGame()
+        val party = game.party(PathingSettings())
+        val actions = setOf(PathAction.HydroCollect)
+        game.noFrameUntil = game.time + 3_000
+        assertThrows(RetryException::class.java) { party.prepare(actions) }
+        assertEquals(4_000L, game.time)
+        assertTrue(game.events.isEmpty())
+
+        game.noFrameUntil = game.time + 1_000
+        party.prepare(actions)
+        val start = game.time
+        game.noFrameUntil = start + 3_000
+        assertThrows(RetryException::class.java) { party.collect(PathAction.HydroCollect) }
+        assertEquals(start + 3_000, game.time)
+        assertEquals(listOf("switch"), game.events)
+        game.noFrameUntil = game.time + 1_000
+        party.collect(PathAction.HydroCollect)
+        assertTrue(game.events.contains("attack:芭芭拉"))
+    }
+
+    @Test fun `necessary switches wait at most three seconds but prepared team does not wait`() {
+        val game = FakeGame().apply { motion = MotionStatus.Unknown }
+        val party = game.party(PathingSettings())
+        val actions = setOf(PathAction.HydroCollect)
+        assertThrows(RetryException::class.java) { party.prepare(actions) }
+        assertEquals(4_000L, game.time)
+        assertTrue(game.events.isEmpty())
+        game.motion = MotionStatus.Ground
+        party.prepare(actions)
+        game.motion = MotionStatus.Swim
+        val start = game.time
+        party.prepare(actions)
+        assertEquals(start, game.time)
+        assertThrows(RetryException::class.java) { party.collect(PathAction.HydroCollect) }
+        assertEquals(start + 3_000, game.time)
+        assertEquals(listOf("switch"), game.events)
+    }
+
+    @Test fun `unavailable motion keeps preparation and collection return only`() {
+        val game = FakeGame().apply { available = false }
+        val party = game.party(PathingSettings(mainAvatars = listOf("迪希雅"), guardianShortAvatars = listOf("丽莎")))
+        party.prepare(setOf(PathAction.HydroCollect))
+        party.walk()
+        assertFalse(party.renewGuardian())
+        assertEquals(listOf("switch"), game.events)
+        party.collect(PathAction.HydroCollect)
+        assertEquals(listOf("switch", "switch", "attack:芭芭拉", "switch"), game.events)
+        assertEquals("迪希雅", game.active)
+    }
+
     @Test fun `multiple walking candidates skip absent characters and honor configured order`() {
         val game = FakeGame()
         val party = game.party(PathingSettings(mainAvatars = listOf("夜兰", "丽莎", "迪希雅")))
@@ -187,10 +323,7 @@ class PathingPartyTest {
     @Test fun `route guard runs before each character input`() {
         val game = FakeGame()
         val party = game.party(PathingSettings())
-        party.setBeforeInput {
-            game.events += "guard"
-            false
-        }
+        game.recordGuard = true
         party.prepare(setOf(PathAction.HydroCollect))
         game.events.clear()
 
@@ -198,7 +331,7 @@ class PathingPartyTest {
 
         assertEquals(
             listOf("guard", "switch", "guard", "attack:芭芭拉", "guard", "switch"),
-            game.events,
+            game.events.zipWithNext().filter { it.second != "guard" }.flatMap { it.toList() },
         )
     }
 
@@ -212,15 +345,37 @@ class PathingPartyTest {
         var active = "迪希雅"
         var time = 1_000L
         var switchingEnabled = true
+        var afterSwitch = {}
         var cancelOnSkill = false
         val blockedAvatars = HashSet<String>()
         val events = ArrayList<String>()
         val logs = ArrayList<String>()
         private val visible get() = team.filter { it.name != active }
+        var recordGuard = false
+        var available = true
+        var motion = MotionStatus.Ground
+        var motionCostMs = 0L
+        private val vision = object : PathingVision by UnavailablePathingVision {
+            override val motionAvailable get() = available
+            override fun motionStatus(frame: Mat) = motion.also { time += motionCostMs }
+            override fun isInMainUi(frame: Mat) = true.also { if (recordGuard) events += "guard" }
+        }
+        var capturing = true
+        var skipFirstTimeout = false
+        var repeatFrame = false
+        var onTimeout = {}
+        var noFrameUntil = 0L
         private val source = object : PathingFrameSource {
-            override fun isCapturing() = true
-            override fun acquireNewer(afterSequence: Long, timeoutMs: Long) =
-                CapturedBgrFrame(1, 1, Mat(1, 1, CvType.CV_8UC3), afterSequence + 1)
+            override fun isCapturing() = capturing
+            override fun acquireNewer(afterSequence: Long, timeoutMs: Long): CapturedBgrFrame? {
+                if (time < noFrameUntil && !(skipFirstTimeout && afterSequence == 0L)) {
+                    time += timeoutMs
+                    onTimeout()
+                    return null
+                }
+                val sequence = if (repeatFrame) afterSequence else afterSequence + 1
+                return CapturedBgrFrame(1, 1, Mat(1, 1, CvType.CV_8UC3), sequence, sessionId = 42)
+            }
         }
         val runtime = PathingRuntime(source, sleep = { time += it }, nanoTime = { time * 1_000_000 })
         fun party(settings: PathingSettings): PathingParty {
@@ -229,7 +384,7 @@ class PathingPartyTest {
                 buttons = mapOf(GameButton.Attack to ControlPoint(300, 300), GameButton.Skill to ControlPoint(400, 400)))
             return PathingParty(runtime, GameInput(layout, 500, 500, this), PartyRecognizer {
                 PartySnapshot(visible.mapIndexed { index, avatar -> VisibleAvatar(avatar, IntRect(10, index * 30, 10, 10), 1f) })
-            }, settings, UnavailablePathingVision, { logs += it }, { time })
+            }, settings, vision, { logs += it }, { time })
         }
         override fun tap(x: Int, y: Int, durationMs: Long): Boolean {
             when {
@@ -237,6 +392,7 @@ class PathingPartyTest {
                     events += "switch"
                     val target = visible[y / 30].name
                     if (switchingEnabled && target !in blockedAvatars) active = target
+                    afterSwitch()
                 }
                 x == 300 -> events += "attack:$active"
                 x == 400 -> events += "skill:$active"
@@ -248,14 +404,16 @@ class PathingPartyTest {
             if (cancelOnSkill) runtime.cancel()
             return true
         }
-        override fun buttonUp(id: String): Boolean { events += "up:$id"; return true }
+        var releaseSkill = true
+        override fun buttonUp(id: String): Boolean { events += "up:$id"; return releaseSkill }
         override fun padHold(x: Int, y: Int) = true
         override fun padRelease() = true
         override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long) = true
         override fun dragBegin(x: Int, y: Int) = true
         override fun dragStep(x: Int, y: Int, durationMs: Long) = true
         override fun dragEnd() = true
-        override fun releaseAll() = true
+        var releases = 0
+        override fun releaseAll(): Boolean { releases++; return true }
     }
 
     companion object {
